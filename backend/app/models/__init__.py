@@ -12,6 +12,18 @@ from app.models.candidate_profile import CandidateProfile
 from app.models.candidate_skill import CandidateSkill, CandidateSkillEvidence
 from app.models.candidate_target import CandidateTarget
 from app.models.competency import Competency, CompetencyDimension
+from app.models.evaluation import (
+    CriterionDetermination,
+    CriterionEvaluation,
+    EvaluationRun,
+    EvaluationRunStatus,
+    ManualCriterionReview,
+    ManualReview,
+    ManualReviewStatus,
+    ParticipationStatus,
+    ReviewAssignmentStatus,
+    TaskEvaluation,
+)
 from app.models.evaluation_rubric import EvaluationMode, EvaluationRubric
 from app.models.evidence_item import EvidenceItem, EvidenceType
 from app.models.evidence_source import (
@@ -81,4 +93,14 @@ __all__ = [
     "AttemptStatus",
     "TaskSubmission",
     "TaskSubmissionStatus",
+    "EvaluationRun",
+    "EvaluationRunStatus",
+    "ParticipationStatus",
+    "ReviewAssignmentStatus",
+    "CriterionDetermination",
+    "ManualReviewStatus",
+    "TaskEvaluation",
+    "CriterionEvaluation",
+    "ManualReview",
+    "ManualCriterionReview",
 ]

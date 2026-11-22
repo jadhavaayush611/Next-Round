@@ -23,6 +23,7 @@ from app.db.session import Base
 if TYPE_CHECKING:
     from app.models.assessment_definition import AssessmentDefinition
     from app.models.competency import Competency
+    from app.models.evaluation import TaskEvaluation
     from app.models.evaluation_rubric import EvaluationRubric
 
 
@@ -136,4 +137,10 @@ class AssessmentTask(Base):
         back_populates="task",
         uselist=False,
         cascade="all, delete-orphan",
+    )
+    task_evaluations: Mapped[list["TaskEvaluation"]] = relationship(
+        "TaskEvaluation",
+        back_populates="task",
+        cascade="all, delete-orphan",
+        overlaps="evaluation_run,submission,task_evaluations",
     )

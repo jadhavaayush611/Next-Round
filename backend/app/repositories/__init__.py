@@ -7,6 +7,13 @@ from app.repositories.candidate_profile import CandidateProfileRepository
 from app.repositories.candidate_skill import CandidateSkillRepository
 from app.repositories.candidate_target import CandidateTargetRepository
 from app.repositories.competency import CompetencyRepository
+from app.repositories.evaluation import (
+    CriterionEvaluationRepository,
+    EvaluationRunRepository,
+    ManualCriterionReviewRepository,
+    ManualReviewRepository,
+    TaskEvaluationRepository,
+)
 from app.repositories.evaluation_rubric import EvaluationRubricRepository
 from app.repositories.evidence_item import EvidenceItemRepository
 from app.repositories.evidence_source import EvidenceSourceRepository
@@ -38,4 +45,9 @@ __all__ = [
     "EvaluationRubricRepository",
     "AssessmentAttemptRepository",
     "TaskSubmissionRepository",
+    "EvaluationRunRepository",
+    "TaskEvaluationRepository",
+    "CriterionEvaluationRepository",
+    "ManualReviewRepository",
+    "ManualCriterionReviewRepository",
 ]

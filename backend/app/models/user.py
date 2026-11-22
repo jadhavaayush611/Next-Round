@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from app.models.candidate_claim import CandidateClaim
     from app.models.candidate_profile import CandidateProfile
     from app.models.candidate_skill import CandidateSkill
+    from app.models.evaluation import ManualReview
     from app.models.evidence_source import EvidenceSource
     from app.models.resume import Resume
 
@@ -66,6 +67,11 @@ class User(Base):
     assessment_attempts: Mapped[list["AssessmentAttempt"]] = relationship(
         "AssessmentAttempt",
         back_populates="user",
+        cascade="all, delete-orphan",
+    )
+    manual_reviews: Mapped[list["ManualReview"]] = relationship(
+        "ManualReview",
+        back_populates="reviewer",
         cascade="all, delete-orphan",
     )
 

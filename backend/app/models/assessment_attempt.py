@@ -19,6 +19,7 @@ from app.db.session import Base
 
 if TYPE_CHECKING:
     from app.models.assessment_definition import AssessmentDefinition
+    from app.models.evaluation import EvaluationRun
     from app.models.task_submission import TaskSubmission
     from app.models.user import User
 
@@ -131,4 +132,10 @@ class AssessmentAttempt(Base):
         back_populates="attempt",
         cascade="all, delete-orphan",
         order_by="TaskSubmission.created_at",
+    )
+    evaluation_runs: Mapped[list["EvaluationRun"]] = relationship(
+        "EvaluationRun",
+        back_populates="attempt",
+        cascade="all, delete-orphan",
+        order_by="EvaluationRun.run_number",
     )

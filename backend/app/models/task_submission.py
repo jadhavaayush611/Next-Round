@@ -21,6 +21,7 @@ from app.db.session import Base
 if TYPE_CHECKING:
     from app.models.assessment_attempt import AssessmentAttempt
     from app.models.assessment_task import AssessmentTask
+    from app.models.evaluation import TaskEvaluation
 
 
 class TaskSubmissionStatus(enum.StrEnum):
@@ -114,4 +115,10 @@ class TaskSubmission(Base):
     task: Mapped["AssessmentTask"] = relationship(
         "AssessmentTask",
         overlaps="attempt,submissions",
+    )
+    task_evaluations: Mapped[list["TaskEvaluation"]] = relationship(
+        "TaskEvaluation",
+        back_populates="submission",
+        cascade="all, delete-orphan",
+        overlaps="evaluation_run,task,task_evaluations",
     )

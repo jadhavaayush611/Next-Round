@@ -1,0 +1,750 @@
+import uuid
+from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from sqlalchemy import func, select, update
+from sqlalchemy.orm import Session, selectinload
+
+from app.models.evaluation import (
+    CriterionEvaluation,
+    EvaluationRun,
+    EvaluationRunStatus,
+    ManualCriterionReview,
+    ManualReview,
+    ManualReviewStatus,
+    ReviewAssignmentStatus,
+    TaskEvaluation,
+)
+from app.repositories.base import BaseRepository
+
+
+def _extract_valid_criterion_ids(criteria_snapshot: Any) -> set[str]:
+    """Extracts non-empty string criterion IDs from a rubric criteria snapshot."""
+    if not isinstance(criteria_snapshot, list):
+        return set()
+    result: set[str] = set()
+    for item in criteria_snapshot:
+        if isinstance(item, dict):
+            cid = item.get("criterion_id") or item.get("id")
+            if cid and isinstance(cid, str):
+                result.add(cid)
+    return result
+
+
+class EvaluationRunRepository(BaseRepository[EvaluationRun]):
+    """
+    Repository for managing EvaluationRun lifecycle, worker lease fencing,
+    and durable transactional queue operations.
+    """
+
+    FENCED_FIELDS: frozenset[str] = frozenset(
+        {
+            "status",
+            "worker_id",
+            "lease_token",
+            "lease_expires_at",
+            "delivery_attempts",
+            "backoff_until",
+            "error_message",
+            "error_details",
+            "started_at",
+            "completed_at",
+        }
+    )
+
+    def __init__(self, db: Session):
+        super().__init__(EvaluationRun, db)
+
+    def update(self, db_obj: EvaluationRun, obj_in: dict[str, Any]) -> EvaluationRun:
+        """
+        Generic update override that enforces worker lease fencing.
+        Rejects modifications to worker-owned lifecycle state or lease fields.
+        """
+        violating_fields = set(obj_in.keys()) & self.FENCED_FIELDS
+        if violating_fields:
+            raise ValueError(
+                f"Generic update cannot modify worker-fenced fields: {sorted(violating_fields)}. "
+                "Use fenced lifecycle operations instead."
+            )
+        return super().update(db_obj, obj_in)
+
+    def _apply_for_update(self, stmt: Any) -> Any:
+        """Applies row-level FOR UPDATE locking on PostgreSQL."""
+        bind = self.db.get_bind()
+        if bind and bind.dialect.name == "postgresql":
+            return stmt.with_for_update()
+        return stmt
+
+    def get_by_id(
+        self, run_id: uuid.UUID, for_update: bool = False
+    ) -> EvaluationRun | None:
+        """Fetch evaluation run by primary key with optional locking."""
+        stmt = (
+            select(self.model)
+            .options(selectinload(self.model.task_evaluations))
+            .where(self.model.id == run_id)
+        )
+        if for_update:
+            stmt = self._apply_for_update(stmt)
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def get_latest_run_for_attempt(self, attempt_id: uuid.UUID) -> EvaluationRun | None:
+        """Fetch the most recent evaluation run for an assessment attempt."""
+        stmt = (
+            select(self.model)
+            .options(selectinload(self.model.task_evaluations))
+            .where(self.model.attempt_id == attempt_id)
+            .order_by(self.model.run_number.desc())
+            .limit(1)
+        )
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def list_runs_for_attempt(self, attempt_id: uuid.UUID) -> Sequence[EvaluationRun]:
+        """Fetch all evaluation runs for an attempt ordered chronologically."""
+        stmt = (
+            select(self.model)
+            .options(selectinload(self.model.task_evaluations))
+            .where(self.model.attempt_id == attempt_id)
+            .order_by(self.model.run_number.asc())
+        )
+        return self.db.execute(stmt).scalars().all()
+
+    def get_max_run_number(self, attempt_id: uuid.UUID) -> int:
+        """Fetch the maximum run_number for an attempt (defaults to 0 if none exist)."""
+        stmt = select(func.coalesce(func.max(self.model.run_number), 0)).where(
+            self.model.attempt_id == attempt_id
+        )
+        return int(self.db.execute(stmt).scalar_one() or 0)
+
+    def create_run(self, run: EvaluationRun) -> EvaluationRun:
+        """
+        Flushes a new EvaluationRun to the session without committing.
+        Service layer owns transaction boundaries.
+        """
+        self.db.add(run)
+        self.db.flush()
+        return run
+
+    def claim_run_for_worker(
+        self,
+        run_id: uuid.UUID,
+        worker_id: str,
+        lease_duration_seconds: int = 300,
+    ) -> tuple[EvaluationRun | None, uuid.UUID | None]:
+        """
+        Claims or reclaims a run for an active worker, generating a brand new lease_token.
+        Fencing invariant: Rotating the lease token invalidates any stale worker.
+        """
+        now = datetime.now(UTC)
+        new_token = uuid.uuid4()
+        lease_expires = now + timedelta(seconds=lease_duration_seconds)
+
+        stmt = (
+            update(self.model)
+            .where(
+                self.model.id == run_id,
+                (
+                    (self.model.status == EvaluationRunStatus.PENDING)
+                    | (
+                        (self.model.status == EvaluationRunStatus.RUNNING)
+                        & (self.model.lease_expires_at < now)
+                    )
+                ),
+                self.model.delivery_attempts < self.model.max_delivery_attempts,
+            )
+            .values(
+                status=EvaluationRunStatus.RUNNING,
+                worker_id=worker_id,
+                lease_token=new_token,
+                lease_expires_at=lease_expires,
+                delivery_attempts=self.model.delivery_attempts + 1,
+                started_at=func.coalesce(self.model.started_at, now),
+                updated_at=now,
+            )
+            .execution_options(synchronize_session="fetch")
+        )
+        result = self.db.execute(stmt)
+        self.db.flush()
+        if getattr(result, "rowcount", 0) > 0:
+            claimed_run = self.get_by_id(run_id)
+            return claimed_run, new_token
+        return None, None
+
+    def renew_lease(
+        self,
+        run_id: uuid.UUID,
+        lease_token: uuid.UUID,
+        lease_duration_seconds: int = 300,
+    ) -> bool:
+        """
+        Worker heartbeat: Extends lease_expires_at WITHOUT rotating lease_token.
+        Fencing check: Predicates on matching lease_token and status=RUNNING.
+        """
+        now = datetime.now(UTC)
+        new_expires = now + timedelta(seconds=lease_duration_seconds)
+
+        stmt = (
+            update(self.model)
+            .where(
+                self.model.id == run_id,
+                self.model.lease_token == lease_token,
+                self.model.status == EvaluationRunStatus.RUNNING,
+            )
+            .values(
+                lease_expires_at=new_expires,
+                updated_at=now,
+            )
+        )
+        result = self.db.execute(stmt)
+        self.db.flush()
+        return bool(getattr(result, "rowcount", 0) > 0)
+
+    def complete_run(
+        self,
+        run_id: uuid.UUID,
+        lease_token: uuid.UUID,
+        status: EvaluationRunStatus = EvaluationRunStatus.COMPLETED,
+    ) -> bool:
+        """
+        Transitions run to COMPLETED or AWAITING_MANUAL_REVIEW.
+        Fencing check: Fails if lease_token does not match.
+        """
+        now = datetime.now(UTC)
+        stmt = (
+            update(self.model)
+            .where(
+                self.model.id == run_id,
+                self.model.lease_token == lease_token,
+                self.model.status == EvaluationRunStatus.RUNNING,
+            )
+            .values(
+                status=status,
+                completed_at=now if status == EvaluationRunStatus.COMPLETED else None,
+                lease_token=None,
+                worker_id=None,
+                updated_at=now,
+            )
+        )
+        result = self.db.execute(stmt)
+        self.db.flush()
+        return bool(getattr(result, "rowcount", 0) > 0)
+
+    def fail_run(
+        self,
+        run_id: uuid.UUID,
+        lease_token: uuid.UUID,
+        error_message: str,
+        error_details: dict[str, Any] | None = None,
+    ) -> bool:
+        """
+        Marks run as permanently FAILED.
+        Fencing check: Fails if lease_token does not match.
+        """
+        now = datetime.now(UTC)
+        stmt = (
+            update(self.model)
+            .where(
+                self.model.id == run_id,
+                self.model.lease_token == lease_token,
+                self.model.status == EvaluationRunStatus.RUNNING,
+            )
+            .values(
+                status=EvaluationRunStatus.FAILED,
+                error_message=error_message,
+                error_details=error_details,
+                completed_at=now,
+                lease_token=None,
+                worker_id=None,
+                updated_at=now,
+            )
+        )
+        result = self.db.execute(stmt)
+        self.db.flush()
+        return bool(getattr(result, "rowcount", 0) > 0)
+
+    def retry_run(
+        self,
+        run_id: uuid.UUID,
+        lease_token: uuid.UUID,
+        backoff_seconds: int,
+        error_message: str | None = None,
+    ) -> bool:
+        """
+        Resets a transiently failed run to PENDING with exponential backoff.
+        Fencing check: Fails if lease_token does not match.
+        """
+        now = datetime.now(UTC)
+        backoff_until = now + timedelta(seconds=backoff_seconds)
+        stmt = (
+            update(self.model)
+            .where(
+                self.model.id == run_id,
+                self.model.lease_token == lease_token,
+                self.model.status == EvaluationRunStatus.RUNNING,
+            )
+            .values(
+                status=EvaluationRunStatus.PENDING,
+                backoff_until=backoff_until,
+                lease_token=None,
+                worker_id=None,
+                error_message=error_message,
+                updated_at=now,
+            )
+        )
+        result = self.db.execute(stmt)
+        self.db.flush()
+        return bool(getattr(result, "rowcount", 0) > 0)
+
+    def reap_stale_exhausted_runs(self) -> int:
+        """
+        Reaps runs stuck in RUNNING whose leases expired and have exhausted delivery retries.
+        Transitions them to FAILED, preventing permanently hung jobs.
+        """
+        now = datetime.now(UTC)
+        stmt = (
+            update(self.model)
+            .where(
+                self.model.status == EvaluationRunStatus.RUNNING,
+                self.model.lease_expires_at < now,
+                self.model.delivery_attempts >= self.model.max_delivery_attempts,
+            )
+            .values(
+                status=EvaluationRunStatus.FAILED,
+                error_message="Worker lease expired after exhausting all delivery attempts.",
+                completed_at=now,
+                lease_token=None,
+                worker_id=None,
+                updated_at=now,
+            )
+        )
+        result = self.db.execute(stmt)
+        self.db.flush()
+        return int(getattr(result, "rowcount", 0))
+
+
+class TaskEvaluationRepository(BaseRepository[TaskEvaluation]):
+    """
+    Repository for managing TaskEvaluation entities, immutable snapshots,
+    and reviewer assignment transitions.
+    """
+
+    IMMUTABLE_SNAPSHOT_FIELDS: frozenset[str] = frozenset(
+        {
+            "task_payload_snapshot",
+            "rubric_criteria_snapshot",
+            "rubric_metadata_snapshot",
+            "submission_payload_snapshot",
+            "evaluator_version",
+            "schema_version",
+            "evaluation_run_id",
+            "attempt_id",
+            "task_id",
+            "assessment_definition_id",
+        }
+    )
+
+    def __init__(self, db: Session):
+        super().__init__(TaskEvaluation, db)
+
+    def update(self, db_obj: TaskEvaluation, obj_in: dict[str, Any]) -> TaskEvaluation:
+        """
+        Generic update override enforcing evaluation snapshot immutability.
+        Rejects modifications to all evaluation input snapshots, evaluator_version,
+        schema_version, and relational identity.
+        """
+        immutable_keys = set(obj_in.keys()) & self.IMMUTABLE_SNAPSHOT_FIELDS
+        if immutable_keys:
+            raise ValueError(
+                f"Evaluation input snapshots and provenance are immutable: {sorted(immutable_keys)}"
+            )
+        return super().update(db_obj, obj_in)
+
+    def _apply_for_update(self, stmt: Any) -> Any:
+        bind = self.db.get_bind()
+        if bind and bind.dialect.name == "postgresql":
+            return stmt.with_for_update()
+        return stmt
+
+    def get_by_id(
+        self, task_evaluation_id: uuid.UUID, for_update: bool = False
+    ) -> TaskEvaluation | None:
+        """Fetch task evaluation by ID."""
+        stmt = (
+            select(self.model)
+            .options(
+                selectinload(self.model.criterion_evaluations),
+                selectinload(self.model.manual_reviews),
+            )
+            .where(self.model.id == task_evaluation_id)
+        )
+        if for_update:
+            stmt = self._apply_for_update(stmt)
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def get_by_run_and_task(
+        self,
+        evaluation_run_id: uuid.UUID,
+        task_id: uuid.UUID,
+        for_update: bool = False,
+    ) -> TaskEvaluation | None:
+        """Fetch specific task evaluation within a run."""
+        stmt = (
+            select(self.model)
+            .options(
+                selectinload(self.model.criterion_evaluations),
+                selectinload(self.model.manual_reviews),
+            )
+            .where(
+                self.model.evaluation_run_id == evaluation_run_id,
+                self.model.task_id == task_id,
+            )
+        )
+        if for_update:
+            stmt = self._apply_for_update(stmt)
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def list_by_run_id(self, evaluation_run_id: uuid.UUID) -> Sequence[TaskEvaluation]:
+        """List all task evaluations for a run."""
+        stmt = (
+            select(self.model)
+            .options(
+                selectinload(self.model.criterion_evaluations),
+                selectinload(self.model.manual_reviews),
+            )
+            .where(self.model.evaluation_run_id == evaluation_run_id)
+        )
+        return self.db.execute(stmt).scalars().all()
+
+    def create_task_evaluation(self, task_evaluation: TaskEvaluation) -> TaskEvaluation:
+        """Flushes a new TaskEvaluation to session."""
+        self.db.add(task_evaluation)
+        self.db.flush()
+        return task_evaluation
+
+    def claim_for_review(
+        self, task_evaluation_id: uuid.UUID, reviewer_id: uuid.UUID
+    ) -> bool:
+        """
+        Assigns an unassigned task evaluation to a reviewer.
+        Fails if already assigned to a different reviewer.
+        """
+        now = datetime.now(UTC)
+        stmt = (
+            update(self.model)
+            .where(
+                self.model.id == task_evaluation_id,
+                (
+                    (self.model.assigned_reviewer_id.is_(None))
+                    | (self.model.assigned_reviewer_id == reviewer_id)
+                ),
+            )
+            .values(
+                assigned_reviewer_id=reviewer_id,
+                assignment_status=ReviewAssignmentStatus.IN_REVIEW,
+                updated_at=now,
+            )
+        )
+        result = self.db.execute(stmt)
+        self.db.flush()
+        return bool(getattr(result, "rowcount", 0) > 0)
+
+    def finalize_review(self, task_evaluation_id: uuid.UUID) -> bool:
+        """Marks manual review for this task evaluation as completed and finalized."""
+        now = datetime.now(UTC)
+        stmt = (
+            update(self.model)
+            .where(self.model.id == task_evaluation_id)
+            .values(
+                assignment_status=ReviewAssignmentStatus.FINALIZED,
+                is_manual_complete=True,
+                updated_at=now,
+            )
+        )
+        result = self.db.execute(stmt)
+        self.db.flush()
+        return bool(getattr(result, "rowcount", 0) > 0)
+
+
+class CriterionEvaluationRepository(BaseRepository[CriterionEvaluation]):
+    """Repository for managing finalized CriterionEvaluation outcomes."""
+
+    def __init__(self, db: Session):
+        super().__init__(CriterionEvaluation, db)
+
+    def create_criterion_evaluation(
+        self, criterion_eval: CriterionEvaluation
+    ) -> CriterionEvaluation:
+        """Flushes a single CriterionEvaluation to session."""
+        self.db.add(criterion_eval)
+        self.db.flush()
+        return criterion_eval
+
+    def create_batch(
+        self, evaluations: list[CriterionEvaluation]
+    ) -> list[CriterionEvaluation]:
+        """Flushes a batch of CriterionEvaluations to session."""
+        for eval_item in evaluations:
+            self.db.add(eval_item)
+        self.db.flush()
+        return evaluations
+
+    def list_by_task_evaluation_id(
+        self, task_evaluation_id: uuid.UUID
+    ) -> Sequence[CriterionEvaluation]:
+        """List all criteria evaluations for a task evaluation."""
+        stmt = (
+            select(self.model)
+            .where(self.model.task_evaluation_id == task_evaluation_id)
+            .order_by(self.model.criterion_id.asc())
+        )
+        return self.db.execute(stmt).scalars().all()
+
+    def get_by_task_and_criterion(
+        self, task_evaluation_id: uuid.UUID, criterion_id: str
+    ) -> CriterionEvaluation | None:
+        """Fetch evaluation for a specific criterion on a task."""
+        stmt = select(self.model).where(
+            self.model.task_evaluation_id == task_evaluation_id,
+            self.model.criterion_id == criterion_id,
+        )
+        return self.db.execute(stmt).scalar_one_or_none()
+
+
+class ManualReviewRepository(BaseRepository[ManualReview]):
+    """
+    Repository for managing ManualReview entities, draft/submitted decisions,
+    and append-only revision histories.
+    """
+
+    def __init__(self, db: Session):
+        super().__init__(ManualReview, db)
+
+    def get_by_id(self, review_id: uuid.UUID) -> ManualReview | None:
+        """Fetch manual review by ID."""
+        stmt = (
+            select(self.model)
+            .options(selectinload(self.model.criterion_reviews))
+            .where(self.model.id == review_id)
+        )
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def get_latest_submitted_review(
+        self, task_evaluation_id: uuid.UUID
+    ) -> ManualReview | None:
+        """Fetch the latest submitted review revision for a task evaluation."""
+        stmt = (
+            select(self.model)
+            .options(selectinload(self.model.criterion_reviews))
+            .where(
+                self.model.task_evaluation_id == task_evaluation_id,
+                self.model.status == ManualReviewStatus.SUBMITTED,
+            )
+            .order_by(self.model.revision.desc())
+            .limit(1)
+        )
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def list_reviews_for_task(
+        self, task_evaluation_id: uuid.UUID
+    ) -> Sequence[ManualReview]:
+        """List all manual reviews (drafts and submitted revisions) for a task."""
+        stmt = (
+            select(self.model)
+            .options(selectinload(self.model.criterion_reviews))
+            .where(self.model.task_evaluation_id == task_evaluation_id)
+            .order_by(self.model.revision.asc())
+        )
+        return self.db.execute(stmt).scalars().all()
+
+    def get_max_revision(
+        self, task_evaluation_id: uuid.UUID, reviewer_id: uuid.UUID
+    ) -> int:
+        """Fetch max revision number for reviewer on this task evaluation."""
+        stmt = select(func.coalesce(func.max(self.model.revision), 0)).where(
+            self.model.task_evaluation_id == task_evaluation_id,
+            self.model.reviewer_id == reviewer_id,
+        )
+        return int(self.db.execute(stmt).scalar_one() or 0)
+
+    def create_manual_review(self, review: ManualReview) -> ManualReview:
+        """
+        Creates a new manual review revision with concurrency safety.
+        Locks parent TaskEvaluation, verifies no active DRAFT exists for
+        (task_evaluation_id, reviewer_id), safely calculates the next revision number,
+        and flushes.
+        """
+        task_eval_repo = TaskEvaluationRepository(self.db)
+        task_eval = task_eval_repo.get_by_id(review.task_evaluation_id, for_update=True)
+        if not task_eval:
+            raise ValueError(f"TaskEvaluation {review.task_evaluation_id} not found.")
+
+        # Enforce at most one active DRAFT per task evaluation and reviewer
+        stmt = select(self.model).where(
+            self.model.task_evaluation_id == review.task_evaluation_id,
+            self.model.reviewer_id == review.reviewer_id,
+            self.model.status == ManualReviewStatus.DRAFT,
+        )
+        existing_draft = self.db.execute(stmt).scalar_one_or_none()
+        if existing_draft:
+            raise ValueError(
+                f"An active DRAFT manual review already exists for reviewer {review.reviewer_id} on task evaluation {review.task_evaluation_id}."
+            )
+
+        max_rev = self.get_max_revision(review.task_evaluation_id, review.reviewer_id)
+        review.revision = max_rev + 1
+
+        self.db.add(review)
+        self.db.flush()
+        return review
+
+    def submit_review(
+        self,
+        review_id: uuid.UUID,
+        candidate_feedback: str | None = None,
+        internal_notes: str | None = None,
+    ) -> ManualReview | None:
+        """
+        Transitions a DRAFT manual review to SUBMITTED.
+        Preserves revision history immutably and is strictly idempotent.
+        """
+        review = self.get_by_id(review_id)
+        if not review:
+            return None
+        if review.status == ManualReviewStatus.SUBMITTED:
+            return review
+
+        now = datetime.now(UTC)
+        review.status = ManualReviewStatus.SUBMITTED
+        review.submitted_at = now
+        if candidate_feedback is not None:
+            review.candidate_feedback = candidate_feedback
+        if internal_notes is not None:
+            review.internal_notes = internal_notes
+        review.updated_at = now
+        self.db.flush()
+        return review
+
+    def add_criterion_reviews(
+        self, criterion_reviews: list[ManualCriterionReview]
+    ) -> list[ManualCriterionReview]:
+        """
+        Flushes manual criterion reviews to session after verifying:
+        1. Parent ManualReview is in DRAFT status (not SUBMITTED).
+        2. Every criterion_id exists in parent TaskEvaluation's rubric_criteria_snapshot.
+        """
+        for item in criterion_reviews:
+            parent_review = self.get_by_id(item.manual_review_id)
+            if not parent_review:
+                raise ValueError(
+                    f"Parent ManualReview {item.manual_review_id} not found."
+                )
+            if parent_review.status == ManualReviewStatus.SUBMITTED:
+                raise ValueError(
+                    f"Cannot add criterion review: parent ManualReview {parent_review.id} is SUBMITTED."
+                )
+
+            task_eval_stmt = select(TaskEvaluation).where(
+                TaskEvaluation.id == parent_review.task_evaluation_id
+            )
+            task_eval = self.db.execute(task_eval_stmt).scalar_one_or_none()
+            if not task_eval:
+                raise ValueError(
+                    f"Parent TaskEvaluation {parent_review.task_evaluation_id} not found."
+                )
+
+            valid_ids = _extract_valid_criterion_ids(task_eval.rubric_criteria_snapshot)
+            if not item.criterion_id or item.criterion_id not in valid_ids:
+                raise ValueError(
+                    f"Criterion ID '{item.criterion_id}' is invalid, missing, or does not exist in rubric criteria snapshot: {sorted(valid_ids)}"
+                )
+
+            item.manual_review = parent_review
+            self.db.add(item)
+            self.db.expire(parent_review, ["criterion_reviews"])
+        self.db.flush()
+        return criterion_reviews
+
+    def update(self, db_obj: ManualReview, obj_in: dict[str, Any]) -> ManualReview:
+        """
+        Generic update override for ManualReview.
+        Prevents mutating submitted manual reviews (preserves submitted review revisions).
+        """
+        if db_obj.status == ManualReviewStatus.SUBMITTED:
+            raise ValueError(
+                f"ManualReview {db_obj.id} is SUBMITTED and cannot be modified."
+            )
+        return super().update(db_obj, obj_in)
+
+    def update_criterion_review(
+        self, criterion_review: ManualCriterionReview, update_data: dict[str, Any]
+    ) -> ManualCriterionReview:
+        """
+        Updates a ManualCriterionReview if and only if its parent review is in DRAFT.
+        """
+        parent_review = self.get_by_id(criterion_review.manual_review_id)
+        if not parent_review or parent_review.status == ManualReviewStatus.SUBMITTED:
+            raise ValueError(
+                "Cannot modify criterion review: parent ManualReview is SUBMITTED."
+            )
+        if "criterion_id" in update_data:
+            new_cid = update_data["criterion_id"]
+            task_eval_stmt = select(TaskEvaluation).where(
+                TaskEvaluation.id == parent_review.task_evaluation_id
+            )
+            task_eval = self.db.execute(task_eval_stmt).scalar_one_or_none()
+            valid_ids = _extract_valid_criterion_ids(
+                task_eval.rubric_criteria_snapshot if task_eval else []
+            )
+            if not new_cid or new_cid not in valid_ids:
+                raise ValueError(
+                    f"Criterion ID '{new_cid}' is invalid or does not exist in rubric criteria snapshot: {sorted(valid_ids)}"
+                )
+        for key, val in update_data.items():
+            setattr(criterion_review, key, val)
+        self.db.flush()
+        return criterion_review
+
+    def list_criterion_reviews(
+        self, manual_review_id: uuid.UUID
+    ) -> Sequence[ManualCriterionReview]:
+        """List criterion reviews for a manual review revision."""
+        stmt = (
+            select(ManualCriterionReview)
+            .where(ManualCriterionReview.manual_review_id == manual_review_id)
+            .order_by(ManualCriterionReview.criterion_id.asc())
+        )
+        return self.db.execute(stmt).scalars().all()
+
+
+class ManualCriterionReviewRepository(BaseRepository[ManualCriterionReview]):
+    """Repository for managing ManualCriterionReview entities."""
+
+    def __init__(self, db: Session):
+        super().__init__(ManualCriterionReview, db)
+
+    def update(
+        self, db_obj: ManualCriterionReview, obj_in: dict[str, Any]
+    ) -> ManualCriterionReview:
+        parent_stmt = select(ManualReview).where(
+            ManualReview.id == db_obj.manual_review_id
+        )
+        parent_review = self.db.execute(parent_stmt).scalar_one_or_none()
+        if parent_review and parent_review.status == ManualReviewStatus.SUBMITTED:
+            raise ValueError(
+                f"Cannot modify criterion review: parent ManualReview {parent_review.id} is SUBMITTED."
+            )
+        if "criterion_id" in obj_in and parent_review:
+            new_cid = obj_in["criterion_id"]
+            task_eval_stmt = select(TaskEvaluation).where(
+                TaskEvaluation.id == parent_review.task_evaluation_id
+            )
+            task_eval = self.db.execute(task_eval_stmt).scalar_one_or_none()
+            valid_ids = _extract_valid_criterion_ids(
+                task_eval.rubric_criteria_snapshot if task_eval else []
+            )
+            if not new_cid or new_cid not in valid_ids:
+                raise ValueError(
+                    f"Criterion ID '{new_cid}' is invalid or does not exist in rubric criteria snapshot: {sorted(valid_ids)}"
+                )
+        return super().update(db_obj, obj_in)
