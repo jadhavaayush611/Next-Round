@@ -3,7 +3,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import case, cast, func, select, update
 from sqlalchemy.orm import Session, selectinload
 
 from app.models.evaluation import (
@@ -158,6 +158,7 @@ class EvaluationRunRepository(BaseRepository[EvaluationRun]):
                 worker_id=worker_id,
                 lease_token=new_token,
                 lease_expires_at=lease_expires,
+                backoff_until=None,
                 delivery_attempts=self.model.delivery_attempts + 1,
                 started_at=func.coalesce(self.model.started_at, now),
                 updated_at=now,
@@ -170,6 +171,55 @@ class EvaluationRunRepository(BaseRepository[EvaluationRun]):
             claimed_run = self.get_by_id(run_id)
             return claimed_run, new_token
         return None, None
+
+    def poll_and_claim_next_run(
+        self,
+        worker_id: str,
+        lease_duration_seconds: int = 300,
+    ) -> tuple[EvaluationRun | None, uuid.UUID | None]:
+        """
+        Polls and claims the next eligible EvaluationRun in FIFO order.
+        Eligible criteria:
+        1. status = PENDING and (backoff_until IS NULL or backoff_until <= now)
+           OR status = RUNNING and lease_expires_at < now (expired lease reclamation)
+        2. delivery_attempts < max_delivery_attempts
+        Ordered by created_at ASC.
+
+        Concurrency:
+        Under PostgreSQL, applies FOR UPDATE SKIP LOCKED on the candidate selection.
+        Under SQLite, falls back to standard serialized query.
+        """
+        now = datetime.now(UTC)
+        candidate_stmt = (
+            select(self.model.id)
+            .where(
+                (
+                    (self.model.status == EvaluationRunStatus.PENDING)
+                    & (
+                        (self.model.backoff_until.is_(None))
+                        | (self.model.backoff_until <= now)
+                    )
+                )
+                | (
+                    (self.model.status == EvaluationRunStatus.RUNNING)
+                    & (self.model.lease_expires_at < now)
+                ),
+                self.model.delivery_attempts < self.model.max_delivery_attempts,
+            )
+            .order_by(self.model.created_at.asc())
+            .limit(1)
+        )
+        bind = self.db.get_bind()
+        if bind and bind.dialect.name == "postgresql":
+            candidate_stmt = candidate_stmt.with_for_update(skip_locked=True)
+
+        candidate_id = self.db.execute(candidate_stmt).scalar_one_or_none()
+        if not candidate_id:
+            return None, None
+
+        return self.claim_run_for_worker(
+            candidate_id, worker_id, lease_duration_seconds=lease_duration_seconds
+        )
 
     def renew_lease(
         self,
@@ -222,6 +272,7 @@ class EvaluationRunRepository(BaseRepository[EvaluationRun]):
                 status=status,
                 completed_at=now if status == EvaluationRunStatus.COMPLETED else None,
                 lease_token=None,
+                lease_expires_at=None,
                 worker_id=None,
                 updated_at=now,
             )
@@ -255,6 +306,7 @@ class EvaluationRunRepository(BaseRepository[EvaluationRun]):
                 error_details=error_details,
                 completed_at=now,
                 lease_token=None,
+                lease_expires_at=None,
                 worker_id=None,
                 updated_at=now,
             )
@@ -271,11 +323,47 @@ class EvaluationRunRepository(BaseRepository[EvaluationRun]):
         error_message: str | None = None,
     ) -> bool:
         """
-        Resets a transiently failed run to PENDING with exponential backoff.
-        Fencing check: Fails if lease_token does not match.
+        Resets a transiently failed run to PENDING with exponential backoff if attempts remain.
+        If delivery_attempts >= max_delivery_attempts, transitions directly to FAILED (terminal failure),
+        preventing runs from becoming permanently stranded in PENDING.
+        Fencing check: Predicates on matching lease_token and status=RUNNING.
         """
         now = datetime.now(UTC)
         backoff_until = now + timedelta(seconds=backoff_seconds)
+        is_exhausted = self.model.delivery_attempts >= self.model.max_delivery_attempts
+
+        status_case = cast(
+            case(
+                (is_exhausted, EvaluationRunStatus.FAILED),
+                else_=EvaluationRunStatus.PENDING,
+            ),
+            self.model.status.type,
+        )
+        completed_at_case = case(
+            (is_exhausted, now),
+            else_=None,
+        )
+        backoff_until_case = case(
+            (is_exhausted, None),
+            else_=backoff_until,
+        )
+        if error_message:
+            error_msg_case = case(
+                (
+                    is_exhausted,
+                    func.concat(
+                        "Exhausted maximum delivery attempts: ",
+                        error_message,
+                    ),
+                ),
+                else_=error_message,
+            )
+        else:
+            error_msg_case = case(
+                (is_exhausted, "Exhausted maximum delivery attempts."),
+                else_=None,
+            )
+
         stmt = (
             update(self.model)
             .where(
@@ -284,11 +372,13 @@ class EvaluationRunRepository(BaseRepository[EvaluationRun]):
                 self.model.status == EvaluationRunStatus.RUNNING,
             )
             .values(
-                status=EvaluationRunStatus.PENDING,
-                backoff_until=backoff_until,
+                status=status_case,
+                backoff_until=backoff_until_case,
+                completed_at=completed_at_case,
                 lease_token=None,
+                lease_expires_at=None,
                 worker_id=None,
-                error_message=error_message,
+                error_message=error_msg_case,
                 updated_at=now,
             )
         )
@@ -298,22 +388,38 @@ class EvaluationRunRepository(BaseRepository[EvaluationRun]):
 
     def reap_stale_exhausted_runs(self) -> int:
         """
-        Reaps runs stuck in RUNNING whose leases expired and have exhausted delivery retries.
-        Transitions them to FAILED, preventing permanently hung jobs.
+        Reaps abandoned runs that have exhausted delivery attempts:
+        1. Runs in RUNNING whose leases expired and have delivery_attempts >= max_delivery_attempts.
+        2. Runs in PENDING that have delivery_attempts >= max_delivery_attempts (safety net for stranded pending runs).
+        Transitions them to FAILED, preventing permanently hung or unprocessable jobs.
         """
         now = datetime.now(UTC)
         stmt = (
             update(self.model)
             .where(
-                self.model.status == EvaluationRunStatus.RUNNING,
-                self.model.lease_expires_at < now,
-                self.model.delivery_attempts >= self.model.max_delivery_attempts,
+                (
+                    (self.model.status == EvaluationRunStatus.RUNNING)
+                    & (self.model.lease_expires_at < now)
+                    & (self.model.delivery_attempts >= self.model.max_delivery_attempts)
+                )
+                | (
+                    (self.model.status == EvaluationRunStatus.PENDING)
+                    & (self.model.delivery_attempts >= self.model.max_delivery_attempts)
+                )
             )
             .values(
                 status=EvaluationRunStatus.FAILED,
-                error_message="Worker lease expired after exhausting all delivery attempts.",
+                error_message=case(
+                    (
+                        self.model.status == EvaluationRunStatus.RUNNING,
+                        "Worker lease expired after exhausting all delivery attempts.",
+                    ),
+                    else_="Run exhausted all delivery attempts while pending.",
+                ),
                 completed_at=now,
+                backoff_until=None,
                 lease_token=None,
+                lease_expires_at=None,
                 worker_id=None,
                 updated_at=now,
             )
@@ -321,6 +427,75 @@ class EvaluationRunRepository(BaseRepository[EvaluationRun]):
         result = self.db.execute(stmt)
         self.db.flush()
         return int(getattr(result, "rowcount", 0))
+
+    def persist_evaluation_results(
+        self,
+        run_id: uuid.UUID,
+        lease_token: uuid.UUID,
+        task_evaluations: Sequence[
+            TaskEvaluation | tuple[TaskEvaluation, Sequence[CriterionEvaluation]]
+        ],
+        final_status: EvaluationRunStatus = EvaluationRunStatus.COMPLETED,
+    ) -> bool:
+        """
+        Atomically persists evaluation results (TaskEvaluation and CriterionEvaluation rows)
+        and completes the parent EvaluationRun under strict worker lease fencing.
+
+        Transaction Invariants:
+        1. Universal Lock Ordering & Fence Validation:
+           Validates the lease fence and acquires an exclusive row-level lock on the
+           parent EvaluationRun FIRST (`FOR UPDATE` on PostgreSQL).
+        2. Child Record Persistence:
+           Inserts TaskEvaluation and CriterionEvaluation records while holding the parent lock.
+        3. Completion under Lease Fence:
+           Transitions the parent EvaluationRun to final_status (clearing lease fields)
+           under the same transaction and fence.
+        4. Atomicity & Savepoint Isolation:
+           If fence validation, child insert, flush, or parent completion fails,
+           the savepoint rolls back completely; zero partial changes persist.
+        """
+        try:
+            with self.db.begin_nested():
+                # 1. Validate fence and acquire exclusive lock on parent EvaluationRun first
+                lock_stmt = select(self.model.id).where(
+                    self.model.id == run_id,
+                    self.model.lease_token == lease_token,
+                    self.model.status == EvaluationRunStatus.RUNNING,
+                )
+                bind = self.db.get_bind()
+                if bind and bind.dialect.name == "postgresql":
+                    lock_stmt = lock_stmt.with_for_update()
+
+                locked_run_id = self.db.execute(lock_stmt).scalar_one_or_none()
+                if not locked_run_id:
+                    return False
+
+                # 2. Persist child records while holding the parent lock
+                for item in task_evaluations:
+                    if isinstance(item, tuple):
+                        task_eval, crit_evals = item
+                        task_eval.evaluation_run_id = run_id
+                        self.db.add(task_eval)
+                        self.db.flush()
+                        for crit in crit_evals:
+                            crit.task_evaluation_id = task_eval.id
+                            self.db.add(crit)
+                    else:
+                        item.evaluation_run_id = run_id
+                        self.db.add(item)
+                self.db.flush()
+
+                # 3. Complete the parent under the same fence
+                fenced_ok = self.complete_run(run_id, lease_token, status=final_status)
+                if not fenced_ok:
+                    raise ValueError(
+                        f"Worker lease fence validation failed during completion for run '{run_id}'."
+                    )
+
+            self.db.flush()
+            return True
+        except Exception:
+            return False
 
 
 class TaskEvaluationRepository(BaseRepository[TaskEvaluation]):

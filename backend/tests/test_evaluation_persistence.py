@@ -1266,3 +1266,740 @@ def test_manual_review_invalid_or_cross_task_criterion_id_rejected(
     )
     added = review_repo.add_criterion_reviews([c_valid_1, c_valid_2])
     assert len(added) == 2
+
+
+# ==============================================================================
+# Milestone 4.3b.1 Tests: Polling, Fenced Persistence, Exhaustion & Stale Reaping
+# ==============================================================================
+
+
+def test_evaluation_run_poll_and_claim_queue_fifo(db: Session) -> None:
+    """Verifies that poll_and_claim_next_run claims eligible runs in strict FIFO order."""
+    _, definition, _, attempt, _ = create_test_attempt_and_submission(db)
+    repo = EvaluationRunRepository(db)
+
+    now = datetime.now(UTC)
+    runs = [
+        EvaluationRun(
+            attempt_id=attempt.id,
+            assessment_definition_id=definition.id,
+            run_number=1,
+            status=EvaluationRunStatus.PENDING,
+            evaluator_name="test_evaluator",
+            evaluator_version="v1.0.0",
+            schema_version=1,
+            rubric_snapshot_hash="h1",
+            submission_snapshot_hash="s1",
+            created_at=now - timedelta(minutes=30),
+            delivery_attempts=0,
+            max_delivery_attempts=3,
+        ),
+        EvaluationRun(
+            attempt_id=attempt.id,
+            assessment_definition_id=definition.id,
+            run_number=2,
+            status=EvaluationRunStatus.PENDING,
+            evaluator_name="test_evaluator",
+            evaluator_version="v1.0.0",
+            schema_version=1,
+            rubric_snapshot_hash="h2",
+            submission_snapshot_hash="s2",
+            created_at=now - timedelta(minutes=20),
+            delivery_attempts=0,
+            max_delivery_attempts=3,
+        ),
+        EvaluationRun(
+            attempt_id=attempt.id,
+            assessment_definition_id=definition.id,
+            run_number=3,
+            status=EvaluationRunStatus.PENDING,
+            evaluator_name="test_evaluator",
+            evaluator_version="v1.0.0",
+            schema_version=1,
+            rubric_snapshot_hash="h3",
+            submission_snapshot_hash="s3",
+            created_at=now - timedelta(minutes=10),
+            delivery_attempts=0,
+            max_delivery_attempts=3,
+        ),
+    ]
+    for r in runs:
+        repo.create_run(r)
+
+    # Poll 1 -> run 1 (oldest)
+    claimed_1, token_1 = repo.poll_and_claim_next_run("worker_1", 30)
+    assert claimed_1 is not None and token_1 is not None
+    assert claimed_1.id == runs[0].id
+    assert claimed_1.run_number == 1
+    assert claimed_1.status == EvaluationRunStatus.RUNNING
+    assert claimed_1.delivery_attempts == 1
+
+    # Poll 2 -> run 2
+    claimed_2, token_2 = repo.poll_and_claim_next_run("worker_1", 30)
+    assert claimed_2 is not None and token_2 is not None
+    assert claimed_2.id == runs[1].id
+    assert claimed_2.run_number == 2
+    assert claimed_2.status == EvaluationRunStatus.RUNNING
+    assert claimed_2.delivery_attempts == 1
+
+    # Poll 3 -> run 3
+    claimed_3, token_3 = repo.poll_and_claim_next_run("worker_1", 30)
+    assert claimed_3 is not None and token_3 is not None
+    assert claimed_3.id == runs[2].id
+    assert claimed_3.run_number == 3
+    assert claimed_3.status == EvaluationRunStatus.RUNNING
+    assert claimed_3.delivery_attempts == 1
+
+    # Poll 4 -> None
+    claimed_empty, token_empty = repo.poll_and_claim_next_run("worker_1", 30)
+    assert claimed_empty is None
+    assert token_empty is None
+
+
+def test_evaluation_run_poll_and_claim_backoff_filtering(db: Session) -> None:
+    """Verifies that poll_and_claim_next_run skips runs whose backoff_until is in the future."""
+    _, definition, _, attempt, _ = create_test_attempt_and_submission(db)
+    repo = EvaluationRunRepository(db)
+
+    now = datetime.now(UTC)
+    # Run 1: created earlier, but backed off 15 minutes into the future
+    run_backed_off = EvaluationRun(
+        attempt_id=attempt.id,
+        assessment_definition_id=definition.id,
+        run_number=1,
+        status=EvaluationRunStatus.PENDING,
+        evaluator_name="test_evaluator",
+        evaluator_version="v1.0.0",
+        schema_version=1,
+        rubric_snapshot_hash="h1",
+        submission_snapshot_hash="s1",
+        created_at=now - timedelta(minutes=20),
+        backoff_until=now + timedelta(minutes=15),
+        delivery_attempts=1,
+        max_delivery_attempts=3,
+    )
+    # Run 2: created later, but ready to execute immediately
+    run_ready = EvaluationRun(
+        attempt_id=attempt.id,
+        assessment_definition_id=definition.id,
+        run_number=2,
+        status=EvaluationRunStatus.PENDING,
+        evaluator_name="test_evaluator",
+        evaluator_version="v1.0.0",
+        schema_version=1,
+        rubric_snapshot_hash="h2",
+        submission_snapshot_hash="s2",
+        created_at=now - timedelta(minutes=10),
+        backoff_until=None,
+        delivery_attempts=0,
+        max_delivery_attempts=3,
+    )
+    repo.create_run(run_backed_off)
+    repo.create_run(run_ready)
+
+    # First poll must skip run 1 and claim run 2
+    claimed, token = repo.poll_and_claim_next_run("worker_backoff", 30)
+    assert claimed is not None and token is not None
+    assert claimed.id == run_ready.id
+    assert claimed.run_number == 2
+    assert claimed.status == EvaluationRunStatus.RUNNING
+    assert claimed.backoff_until is None
+
+    # Next poll finds no eligible runs because run 1 is still backed off
+    claimed_none, token_none = repo.poll_and_claim_next_run("worker_backoff", 30)
+    assert claimed_none is None
+    assert token_none is None
+
+    # Simulate backoff expiration on run 1
+    run_backed_off.backoff_until = datetime.now(UTC) - timedelta(seconds=10)
+    db.flush()
+
+    # Now run 1 becomes eligible and is claimed; backoff_until is reset to None
+    claimed_1, token_1 = repo.poll_and_claim_next_run("worker_backoff", 30)
+    assert claimed_1 is not None and token_1 is not None
+    assert claimed_1.id == run_backed_off.id
+    assert claimed_1.run_number == 1
+    assert claimed_1.status == EvaluationRunStatus.RUNNING
+    assert claimed_1.backoff_until is None
+
+
+def test_evaluation_run_retry_exhaustion_transitions_to_failed(db: Session) -> None:
+    """Verifies retry_run transitions to FAILED when max_delivery_attempts is reached."""
+    _, definition, _, attempt, _ = create_test_attempt_and_submission(db)
+    repo = EvaluationRunRepository(db)
+
+    run = EvaluationRun(
+        attempt_id=attempt.id,
+        assessment_definition_id=definition.id,
+        run_number=1,
+        status=EvaluationRunStatus.PENDING,
+        evaluator_name="test_evaluator",
+        evaluator_version="v1.0.0",
+        schema_version=1,
+        rubric_snapshot_hash="h1",
+        submission_snapshot_hash="s1",
+        delivery_attempts=0,
+        max_delivery_attempts=2,  # Exactly 2 delivery attempts allowed
+    )
+    repo.create_run(run)
+
+    # Attempt 1: Claim and fail with retry
+    claimed_1, token_1 = repo.poll_and_claim_next_run("worker_1", 30)
+    assert claimed_1 is not None and token_1 is not None
+    assert claimed_1.delivery_attempts == 1
+
+    retry_1 = repo.retry_run(
+        claimed_1.id,
+        token_1,
+        error_message="First attempt transient failure",
+        backoff_seconds=5,
+    )
+    assert retry_1 is True
+
+    run_after_1 = repo.get_by_id(run.id)
+    assert run_after_1 is not None
+    assert run_after_1.status == EvaluationRunStatus.PENDING
+    assert run_after_1.delivery_attempts == 1
+    assert run_after_1.completed_at is None
+    assert run_after_1.backoff_until is not None
+    assert run_after_1.error_message == "First attempt transient failure"
+
+    # Simulate backoff expiration
+    run_after_1.backoff_until = None
+    db.flush()
+
+    # Attempt 2: Claim (reaches delivery_attempts == 2 == max_delivery_attempts)
+    claimed_2, token_2 = repo.poll_and_claim_next_run("worker_2", 30)
+    assert claimed_2 is not None and token_2 is not None
+    assert claimed_2.delivery_attempts == 2
+
+    # Second failure should detect exhaustion and transition directly to FAILED
+    retry_2 = repo.retry_run(
+        claimed_2.id,
+        token_2,
+        error_message="Second attempt permanent failure",
+        backoff_seconds=10,
+    )
+    assert retry_2 is True
+
+    run_after_2 = repo.get_by_id(run.id)
+    assert run_after_2 is not None
+    assert run_after_2.status == EvaluationRunStatus.FAILED
+    assert run_after_2.completed_at is not None
+    assert run_after_2.lease_token is None
+    assert run_after_2.worker_id is None
+    assert run_after_2.lease_expires_at is None
+    assert run_after_2.error_message is not None
+    assert "Second attempt permanent failure" in run_after_2.error_message
+    assert "Exhausted maximum delivery attempts" in run_after_2.error_message
+
+    # Ensure run is not stranded in PENDING and cannot be polled again
+    claimed_none, token_none = repo.poll_and_claim_next_run("worker_3", 30)
+    assert claimed_none is None
+    assert token_none is None
+
+
+def test_evaluation_run_reap_both_expired_running_and_exhausted_pending(
+    db: Session,
+) -> None:
+    """Verifies reap_stale_exhausted_runs reaps expired RUNNING and stranded PENDING runs."""
+    _, definition, _, attempt, _ = create_test_attempt_and_submission(db)
+    repo = EvaluationRunRepository(db)
+
+    now = datetime.now(UTC)
+
+    # 1. Expired RUNNING run at delivery max (should be reaped)
+    run_expired_running = EvaluationRun(
+        attempt_id=attempt.id,
+        assessment_definition_id=definition.id,
+        run_number=1,
+        status=EvaluationRunStatus.RUNNING,
+        evaluator_name="test_evaluator",
+        evaluator_version="v1.0.0",
+        schema_version=1,
+        rubric_snapshot_hash="h1",
+        submission_snapshot_hash="s1",
+        delivery_attempts=3,
+        max_delivery_attempts=3,
+        lease_expires_at=now - timedelta(minutes=10),
+        lease_token=uuid.uuid4(),
+        worker_id="stale_worker",
+    )
+    # 2. Stranded PENDING run at delivery max (should be reaped)
+    run_stranded_pending = EvaluationRun(
+        attempt_id=attempt.id,
+        assessment_definition_id=definition.id,
+        run_number=2,
+        status=EvaluationRunStatus.PENDING,
+        evaluator_name="test_evaluator",
+        evaluator_version="v1.0.0",
+        schema_version=1,
+        rubric_snapshot_hash="h2",
+        submission_snapshot_hash="s2",
+        delivery_attempts=3,
+        max_delivery_attempts=3,
+        error_message="Old failure",
+    )
+    # 3. Healthy RUNNING run (lease active, should NOT be reaped)
+    run_healthy_running = EvaluationRun(
+        attempt_id=attempt.id,
+        assessment_definition_id=definition.id,
+        run_number=3,
+        status=EvaluationRunStatus.RUNNING,
+        evaluator_name="test_evaluator",
+        evaluator_version="v1.0.0",
+        schema_version=1,
+        rubric_snapshot_hash="h3",
+        submission_snapshot_hash="s3",
+        delivery_attempts=1,
+        max_delivery_attempts=3,
+        lease_expires_at=now + timedelta(minutes=10),
+        lease_token=uuid.uuid4(),
+        worker_id="active_worker",
+    )
+    # 4. Healthy PENDING run (attempts remaining, should NOT be reaped)
+    run_healthy_pending = EvaluationRun(
+        attempt_id=attempt.id,
+        assessment_definition_id=definition.id,
+        run_number=4,
+        status=EvaluationRunStatus.PENDING,
+        evaluator_name="test_evaluator",
+        evaluator_version="v1.0.0",
+        schema_version=1,
+        rubric_snapshot_hash="h4",
+        submission_snapshot_hash="s4",
+        delivery_attempts=1,
+        max_delivery_attempts=3,
+    )
+
+    repo.create_run(run_expired_running)
+    repo.create_run(run_stranded_pending)
+    repo.create_run(run_healthy_running)
+    repo.create_run(run_healthy_pending)
+
+    reaped_count = repo.reap_stale_exhausted_runs()
+    assert reaped_count == 2
+
+    # Verify run 1 reaped
+    db.refresh(run_expired_running)
+    assert run_expired_running.status == EvaluationRunStatus.FAILED
+    assert run_expired_running.completed_at is not None
+    assert run_expired_running.lease_token is None
+    assert run_expired_running.error_message is not None
+    assert "Worker lease expired" in run_expired_running.error_message
+
+    # Verify run 2 reaped
+    db.refresh(run_stranded_pending)
+    assert run_stranded_pending.status == EvaluationRunStatus.FAILED
+    assert run_stranded_pending.completed_at is not None
+    assert run_stranded_pending.error_message is not None
+    assert "pending" in run_stranded_pending.error_message.lower()
+
+    # Verify run 3 untouched
+    db.refresh(run_healthy_running)
+    assert run_healthy_running.status == EvaluationRunStatus.RUNNING
+    assert run_healthy_running.completed_at is None
+    assert run_healthy_running.worker_id == "active_worker"
+
+    # Verify run 4 untouched
+    db.refresh(run_healthy_pending)
+    assert run_healthy_pending.status == EvaluationRunStatus.PENDING
+    assert run_healthy_pending.completed_at is None
+
+
+def test_evaluation_run_atomic_persistence_success(db: Session) -> None:
+    """Verifies persist_evaluation_results writes tasks, criteria, and completes the run atomically."""
+    _, definition, task, attempt, submission = create_test_attempt_and_submission(db)
+    run_repo = EvaluationRunRepository(db)
+    task_repo = TaskEvaluationRepository(db)
+    crit_repo = CriterionEvaluationRepository(db)
+
+    run = EvaluationRun(
+        attempt_id=attempt.id,
+        assessment_definition_id=definition.id,
+        run_number=1,
+        status=EvaluationRunStatus.PENDING,
+        evaluator_name="deterministic_mcq_evaluator",
+        evaluator_version="v1.0.0",
+        schema_version=1,
+        rubric_snapshot_hash="h1",
+        submission_snapshot_hash="s1",
+    )
+    run_repo.create_run(run)
+
+    claimed, token = run_repo.poll_and_claim_next_run("eval_worker", 60)
+    assert claimed is not None and token is not None
+
+    task_eval = TaskEvaluation(
+        evaluation_run_id=run.id,
+        attempt_id=attempt.id,
+        task_id=task.id,
+        assessment_definition_id=definition.id,
+        participation_status=ParticipationStatus.ATTEMPTED,
+        evaluation_mode=EvaluationMode.AUTOMATED,
+        task_payload_snapshot=task.payload,
+        rubric_criteria_snapshot=[{"criterion_id": "c1"}, {"criterion_id": "c2"}],
+        rubric_metadata_snapshot={},
+        submission_payload_snapshot=submission.submission_payload,
+        evaluator_version="v1.0.0",
+    )
+    crit_1 = CriterionEvaluation(
+        task_evaluation_id=uuid.uuid4(),  # placeholder, set during atomic persist
+        criterion_id="c1",
+        determination=CriterionDetermination.MET,
+        rationale="Selected option opt_1 is correct",
+    )
+    crit_2 = CriterionEvaluation(
+        task_evaluation_id=uuid.uuid4(),
+        criterion_id="c2",
+        determination=CriterionDetermination.NOT_MET,
+        rationale="Missing optional performance optimization",
+    )
+
+    success = run_repo.persist_evaluation_results(
+        run_id=run.id,
+        lease_token=token,
+        task_evaluations=[(task_eval, [crit_1, crit_2])],
+        final_status=EvaluationRunStatus.COMPLETED,
+    )
+    assert success is True
+
+    # Verify run completion
+    refreshed_run = run_repo.get_by_id(run.id)
+    assert refreshed_run is not None
+    assert refreshed_run.status == EvaluationRunStatus.COMPLETED
+    assert refreshed_run.completed_at is not None
+    assert refreshed_run.lease_token is None
+    assert refreshed_run.worker_id is None
+
+    # Verify TaskEvaluation persisted
+    persisted_tasks = task_repo.list_by_run_id(run.id)
+    assert len(persisted_tasks) == 1
+    assert persisted_tasks[0].id == task_eval.id
+    assert persisted_tasks[0].task_id == task.id
+
+    # Verify CriterionEvaluations persisted and linked to task_evaluation
+    persisted_crits = crit_repo.list_by_task_evaluation_id(task_eval.id)
+    assert len(persisted_crits) == 2
+    determinations = {c.criterion_id: c.determination for c in persisted_crits}
+    assert determinations["c1"] == CriterionDetermination.MET
+    assert determinations["c2"] == CriterionDetermination.NOT_MET
+
+
+def test_evaluation_run_atomic_persistence_rollback_on_fence_failure(
+    db: Session,
+) -> None:
+    """Verifies persist_evaluation_results rolls back completely when lease fencing fails."""
+    _, definition, task, attempt, submission = create_test_attempt_and_submission(db)
+    run_repo = EvaluationRunRepository(db)
+    task_repo = TaskEvaluationRepository(db)
+
+    run = EvaluationRun(
+        attempt_id=attempt.id,
+        assessment_definition_id=definition.id,
+        run_number=1,
+        status=EvaluationRunStatus.PENDING,
+        evaluator_name="deterministic_mcq_evaluator",
+        evaluator_version="v1.0.0",
+        schema_version=1,
+        rubric_snapshot_hash="h1",
+        submission_snapshot_hash="s1",
+    )
+    run_repo.create_run(run)
+
+    claimed, valid_token = run_repo.poll_and_claim_next_run("eval_worker", 60)
+    assert claimed is not None and valid_token is not None
+
+    task_eval = TaskEvaluation(
+        evaluation_run_id=run.id,
+        attempt_id=attempt.id,
+        task_id=task.id,
+        assessment_definition_id=definition.id,
+        participation_status=ParticipationStatus.ATTEMPTED,
+        evaluation_mode=EvaluationMode.AUTOMATED,
+        task_payload_snapshot=task.payload,
+        rubric_criteria_snapshot=[{"criterion_id": "c1"}],
+        rubric_metadata_snapshot={},
+        submission_payload_snapshot=submission.submission_payload,
+        evaluator_version="v1.0.0",
+    )
+    crit = CriterionEvaluation(
+        task_evaluation_id=uuid.uuid4(),
+        criterion_id="c1",
+        determination=CriterionDetermination.MET,
+        rationale="Valid answer",
+    )
+
+    # Attempt persistence with an invalid/stale lease token
+    stale_token = uuid.uuid4()
+    success = run_repo.persist_evaluation_results(
+        run_id=run.id,
+        lease_token=stale_token,
+        task_evaluations=[(task_eval, [crit])],
+        final_status=EvaluationRunStatus.COMPLETED,
+    )
+    assert success is False
+
+    # Verify run was NOT completed and retains its original active token and status
+    refreshed_run = run_repo.get_by_id(run.id)
+    assert refreshed_run is not None
+    assert refreshed_run.status == EvaluationRunStatus.RUNNING
+    assert refreshed_run.completed_at is None
+    assert refreshed_run.lease_token == valid_token
+
+    # Verify no TaskEvaluation records were committed (rolled back)
+    persisted_tasks = task_repo.list_by_run_id(run.id)
+    assert len(persisted_tasks) == 0
+
+
+def test_evaluation_run_atomic_persistence_rollback_on_child_insert_failure(
+    db: Session,
+) -> None:
+    """Verifies that child insert/flush failure rolls back both parent completion and partial children."""
+    _, definition, task, attempt, submission = create_test_attempt_and_submission(db)
+    run_repo = EvaluationRunRepository(db)
+    task_repo = TaskEvaluationRepository(db)
+    crit_repo = CriterionEvaluationRepository(db)
+
+    run = EvaluationRun(
+        attempt_id=attempt.id,
+        assessment_definition_id=definition.id,
+        run_number=1,
+        status=EvaluationRunStatus.PENDING,
+        evaluator_name="deterministic_mcq_evaluator",
+        evaluator_version="v1.0.0",
+        schema_version=1,
+        rubric_snapshot_hash="h1",
+        submission_snapshot_hash="s1",
+    )
+    run_repo.create_run(run)
+
+    claimed, valid_token = run_repo.poll_and_claim_next_run("eval_worker", 60)
+    assert claimed is not None and valid_token is not None
+
+    task_eval = TaskEvaluation(
+        evaluation_run_id=run.id,
+        attempt_id=attempt.id,
+        task_id=task.id,
+        assessment_definition_id=definition.id,
+        participation_status=ParticipationStatus.ATTEMPTED,
+        evaluation_mode=EvaluationMode.AUTOMATED,
+        task_payload_snapshot=task.payload,
+        rubric_criteria_snapshot=[{"criterion_id": "c1"}, {"criterion_id": "c2"}],
+        rubric_metadata_snapshot={},
+        submission_payload_snapshot=submission.submission_payload,
+        evaluator_version="v1.0.0",
+    )
+    # Valid criterion 1
+    crit_1 = CriterionEvaluation(
+        task_evaluation_id=uuid.uuid4(),
+        criterion_id="c1",
+        determination=CriterionDetermination.MET,
+        rationale="Valid rationale",
+    )
+    # Invalid criterion 2: empty rationale violates check constraint ck_criterion_evaluations_rationale_not_empty
+    crit_2 = CriterionEvaluation(
+        task_evaluation_id=uuid.uuid4(),
+        criterion_id="c2",
+        determination=CriterionDetermination.NOT_MET,
+        rationale="   ",  # Invalid blank rationale
+    )
+
+    # Persistence must fail during child insert flush
+    success = run_repo.persist_evaluation_results(
+        run_id=run.id,
+        lease_token=valid_token,
+        task_evaluations=[(task_eval, [crit_1, crit_2])],
+        final_status=EvaluationRunStatus.COMPLETED,
+    )
+    assert success is False
+
+    # Verify parent EvaluationRun was NOT completed and retains RUNNING status and lease token
+    refreshed_run = run_repo.get_by_id(run.id)
+    assert refreshed_run is not None
+    assert refreshed_run.status == EvaluationRunStatus.RUNNING
+    assert refreshed_run.completed_at is None
+    assert refreshed_run.lease_token == valid_token
+    assert refreshed_run.worker_id == "eval_worker"
+
+    # Verify neither task nor criterion records were committed (complete atomic rollback)
+    persisted_tasks = task_repo.list_by_run_id(run.id)
+    assert len(persisted_tasks) == 0
+    persisted_crits = crit_repo.list_by_task_evaluation_id(task_eval.id)
+    assert len(persisted_crits) == 0
+
+
+def test_evaluation_run_atomic_persistence_stale_worker_after_reclamation_rejected(
+    db: Session,
+) -> None:
+    """Verifies a stale worker cannot persist results after another worker has reclaimed the run."""
+    _, definition, task, attempt, submission = create_test_attempt_and_submission(db)
+    run_repo = EvaluationRunRepository(db)
+    task_repo = TaskEvaluationRepository(db)
+
+    run = EvaluationRun(
+        attempt_id=attempt.id,
+        assessment_definition_id=definition.id,
+        run_number=1,
+        status=EvaluationRunStatus.PENDING,
+        evaluator_name="test_evaluator",
+        evaluator_version="v1.0.0",
+        schema_version=1,
+        rubric_snapshot_hash="h1",
+        submission_snapshot_hash="s1",
+        delivery_attempts=0,
+        max_delivery_attempts=3,
+    )
+    run_repo.create_run(run)
+
+    # 1. Worker 1 claims run
+    claimed_w1, token_w1 = run_repo.poll_and_claim_next_run("worker_1", 30)
+    assert claimed_w1 is not None and token_w1 is not None
+    assert claimed_w1.worker_id == "worker_1"
+    assert claimed_w1.delivery_attempts == 1
+
+    # 2. Worker 1 stalls; lease expires
+    claimed_w1.lease_expires_at = datetime.now(UTC) - timedelta(seconds=10)
+    db.flush()
+
+    # 3. Worker 2 claims the expired run; gets new token_w2
+    claimed_w2, token_w2 = run_repo.poll_and_claim_next_run("worker_2", 60)
+    assert claimed_w2 is not None and token_w2 is not None
+    assert token_w2 != token_w1
+    assert claimed_w2.worker_id == "worker_2"
+    assert claimed_w2.delivery_attempts == 2
+
+    # 4. Worker 1 wakes up and attempts to persist results with stale token_w1
+    task_eval = TaskEvaluation(
+        evaluation_run_id=run.id,
+        attempt_id=attempt.id,
+        task_id=task.id,
+        assessment_definition_id=definition.id,
+        participation_status=ParticipationStatus.ATTEMPTED,
+        evaluation_mode=EvaluationMode.AUTOMATED,
+        task_payload_snapshot=task.payload,
+        rubric_criteria_snapshot=[{"criterion_id": "c1"}],
+        rubric_metadata_snapshot={},
+        submission_payload_snapshot=submission.submission_payload,
+        evaluator_version="v1.0.0",
+    )
+    crit = CriterionEvaluation(
+        task_evaluation_id=uuid.uuid4(),
+        criterion_id="c1",
+        determination=CriterionDetermination.MET,
+        rationale="Stale result",
+    )
+
+    success = run_repo.persist_evaluation_results(
+        run_id=run.id,
+        lease_token=token_w1,
+        task_evaluations=[(task_eval, [crit])],
+        final_status=EvaluationRunStatus.COMPLETED,
+    )
+    assert success is False
+
+    # 5. Database state must remain owned by Worker 2
+    refreshed = run_repo.get_by_id(run.id)
+    assert refreshed is not None
+    assert refreshed.status == EvaluationRunStatus.RUNNING
+    assert refreshed.lease_token == token_w2
+    assert refreshed.worker_id == "worker_2"
+    assert refreshed.completed_at is None
+
+    # Zero child records persisted
+    assert len(task_repo.list_by_run_id(run.id)) == 0
+
+
+def test_evaluation_run_terminal_runs_protected_from_retry_and_reaping(
+    db: Session,
+) -> None:
+    """Verifies that terminal runs (COMPLETED / FAILED) cannot be overwritten by retry or stale reaping."""
+    _, definition, _, attempt, _ = create_test_attempt_and_submission(db)
+    repo = EvaluationRunRepository(db)
+
+    # 1. Test COMPLETED run
+    run_completed = EvaluationRun(
+        attempt_id=attempt.id,
+        assessment_definition_id=definition.id,
+        run_number=1,
+        status=EvaluationRunStatus.PENDING,
+        evaluator_name="test_evaluator",
+        evaluator_version="v1.0.0",
+        schema_version=1,
+        rubric_snapshot_hash="h1",
+        submission_snapshot_hash="s1",
+    )
+    repo.create_run(run_completed)
+    _, token_comp = repo.poll_and_claim_next_run("worker_comp", 30)
+    assert token_comp is not None
+
+    # Complete the run
+    completed_ok = repo.complete_run(run_completed.id, token_comp)
+    assert completed_ok is True
+
+    db.refresh(run_completed)
+    assert run_completed.status == EvaluationRunStatus.COMPLETED
+    assert run_completed.lease_token is None
+    assert run_completed.lease_expires_at is None
+    assert run_completed.worker_id is None
+    assert run_completed.completed_at is not None
+
+    # Attempt retry on completed run -> REJECTED
+    retry_comp_rejected = repo.retry_run(
+        run_completed.id, token_comp, backoff_seconds=10, error_message="Belated error"
+    )
+    assert retry_comp_rejected is False
+
+    # Attempt fail on completed run -> REJECTED
+    fail_comp_rejected = repo.fail_run(
+        run_completed.id, token_comp, error_message="Belated fail"
+    )
+    assert fail_comp_rejected is False
+
+    # Attempt reap on completed run -> REJECTED (0 reaped)
+    reaped = repo.reap_stale_exhausted_runs()
+    assert reaped == 0
+
+    db.refresh(run_completed)
+    assert run_completed.status == EvaluationRunStatus.COMPLETED
+    assert run_completed.completed_at is not None
+
+    # 2. Test FAILED run
+    run_failed = EvaluationRun(
+        attempt_id=attempt.id,
+        assessment_definition_id=definition.id,
+        run_number=2,
+        status=EvaluationRunStatus.PENDING,
+        evaluator_name="test_evaluator",
+        evaluator_version="v1.0.0",
+        schema_version=1,
+        rubric_snapshot_hash="h2",
+        submission_snapshot_hash="s2",
+    )
+    repo.create_run(run_failed)
+    _, token_fail = repo.poll_and_claim_next_run("worker_fail", 30)
+    assert token_fail is not None
+
+    # Fail the run
+    failed_ok = repo.fail_run(run_failed.id, token_fail, error_message="Fatal crash")
+    assert failed_ok is True
+
+    db.refresh(run_failed)
+    assert run_failed.status == EvaluationRunStatus.FAILED
+    assert run_failed.lease_token is None
+    assert run_failed.lease_expires_at is None
+    assert run_failed.worker_id is None
+    assert run_failed.completed_at is not None
+
+    # Attempt retry on failed run -> REJECTED
+    retry_fail_rejected = repo.retry_run(
+        run_failed.id, token_fail, backoff_seconds=10, error_message="Late retry"
+    )
+    assert retry_fail_rejected is False
+
+    # Attempt reap on failed run -> REJECTED (0 reaped)
+    reaped_again = repo.reap_stale_exhausted_runs()
+    assert reaped_again == 0
+
+    db.refresh(run_failed)
+    assert run_failed.status == EvaluationRunStatus.FAILED

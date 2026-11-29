@@ -73,6 +73,46 @@ class Settings(BaseSettings):
     GITHUB_MAX_README_BYTES: int = 32768  # 32 KB bounded README text extraction
     GITHUB_MAX_RESPONSE_BYTES: int = 512 * 1024  # 512 KB bounded raw response body
 
+    # Evaluation Worker (Milestone 4.3b.2)
+    EVALUATION_WORKER_ENABLED: bool = False
+    EVALUATION_WORKER_POLL_INTERVAL_SECONDS: float = 2.0
+    EVALUATION_WORKER_LEASE_DURATION_SECONDS: int = 300
+    EVALUATION_WORKER_HEARTBEAT_INTERVAL_SECONDS: float = 60.0
+    EVALUATION_WORKER_SHUTDOWN_TIMEOUT_SECONDS: float = 10.0
+    EVALUATION_WORKER_BACKOFF_BASE_SECONDS: int = 5
+
+    @model_validator(mode="after")
+    def validate_evaluation_worker_settings(self) -> "Settings":
+        if self.EVALUATION_WORKER_POLL_INTERVAL_SECONDS <= 0:
+            raise ValueError(
+                "EVALUATION_WORKER_POLL_INTERVAL_SECONDS must be strictly positive."
+            )
+        if self.EVALUATION_WORKER_LEASE_DURATION_SECONDS <= 0:
+            raise ValueError(
+                "EVALUATION_WORKER_LEASE_DURATION_SECONDS must be strictly positive."
+            )
+        if self.EVALUATION_WORKER_HEARTBEAT_INTERVAL_SECONDS <= 0:
+            raise ValueError(
+                "EVALUATION_WORKER_HEARTBEAT_INTERVAL_SECONDS must be strictly positive."
+            )
+        if (
+            self.EVALUATION_WORKER_HEARTBEAT_INTERVAL_SECONDS
+            >= self.EVALUATION_WORKER_LEASE_DURATION_SECONDS
+        ):
+            raise ValueError(
+                "EVALUATION_WORKER_HEARTBEAT_INTERVAL_SECONDS must be strictly less than "
+                "EVALUATION_WORKER_LEASE_DURATION_SECONDS."
+            )
+        if self.EVALUATION_WORKER_SHUTDOWN_TIMEOUT_SECONDS <= 0:
+            raise ValueError(
+                "EVALUATION_WORKER_SHUTDOWN_TIMEOUT_SECONDS must be strictly positive."
+            )
+        if self.EVALUATION_WORKER_BACKOFF_BASE_SECONDS <= 0:
+            raise ValueError(
+                "EVALUATION_WORKER_BACKOFF_BASE_SECONDS must be strictly positive."
+            )
+        return self
+
     @model_validator(mode="after")
     def validate_production_jwt_secret(self) -> "Settings":
         if self.ENVIRONMENT == "production":

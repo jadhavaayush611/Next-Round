@@ -62,3 +62,37 @@ def client(db: Session) -> Generator[TestClient, None, None]:
     with TestClient(app) as c:
         yield c
     app.dependency_overrides.clear()
+
+
+@pytest.fixture(scope="function")
+def postgres_url() -> str:
+    """Provides validated PostgreSQL URL, skipping only if socket is unreachable."""
+    from tests.postgres_harness import (
+        get_postgres_test_url,
+        is_postgres_socket_reachable,
+    )
+
+    url = get_postgres_test_url()
+    reachable, reason = is_postgres_socket_reachable(url)
+    if not reachable:
+        pytest.skip(reason or "PostgreSQL server is network-unreachable.")
+    return url
+
+
+@pytest.fixture(scope="function")
+def postgres_session_factory(
+    postgres_url: str,
+) -> Generator[sessionmaker[Session], None, None]:
+    """
+    Provides an isolated, schema-scoped PostgreSQL session factory.
+    Skips ONLY when PostgreSQL is genuinely network-unreachable.
+    Authentication, permission, or schema setup errors fail loudly.
+    """
+    from tests.postgres_harness import PostgresSchemaHarness
+
+    harness = PostgresSchemaHarness(postgres_url)
+    session_factory = harness.setup()
+    try:
+        yield session_factory
+    finally:
+        harness.teardown()
