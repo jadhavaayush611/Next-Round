@@ -1,3 +1,5 @@
+import hashlib
+import json
 import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
@@ -6,15 +8,17 @@ from typing import Any, Literal, overload
 from sqlalchemy import select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.models.assessment_attempt import AssessmentAttempt, AttemptStatus
 from app.models.assessment_definition import AssessmentStatus
 from app.models.assessment_task import AssessmentTask
+from app.models.evaluation import EvaluationRun, EvaluationRunStatus
 from app.models.task_submission import TaskSubmission, TaskSubmissionStatus
 from app.repositories.assessment_attempt import AssessmentAttemptRepository
 from app.repositories.assessment_definition import AssessmentDefinitionRepository
 from app.repositories.assessment_task import AssessmentTaskRepository
+from app.repositories.evaluation import EvaluationRunRepository
 from app.repositories.task_submission import TaskSubmissionRepository
 from app.schemas.task_submission import (
     MAX_AGGREGATE_PAYLOAD_BYTES,
@@ -617,14 +621,95 @@ class AssessmentAttemptService:
         self.db.commit()
         return updated_sub
 
+    def _compute_snapshot_hashes(self, attempt: AssessmentAttempt) -> tuple[str, str]:
+        """
+        Computes canonical SHA-256 hashes of the rubric snapshot and candidate submission snapshot.
+        Covers assessment definition identity/version, task definitions/payloads, rubric criteria/metadata,
+        and submission payloads/revisions.
+        """
+        # 1. Rubric snapshot: tasks & rubrics for assessment definition
+        tasks_stmt = (
+            select(AssessmentTask)
+            .where(
+                AssessmentTask.assessment_definition_id
+                == attempt.assessment_definition_id
+            )
+            .options(selectinload(AssessmentTask.rubric))
+            .order_by(AssessmentTask.order_index.asc())
+        )
+        tasks = list(self.db.execute(tasks_stmt).scalars().all())
+        rubric_payload = {
+            "assessment_definition_id": str(attempt.assessment_definition_id),
+            "version": (
+                attempt.assessment_definition.version
+                if attempt.assessment_definition
+                else None
+            ),
+            "tasks": [
+                {
+                    "task_id": str(t.id),
+                    "identifier": t.identifier,
+                    "order_index": t.order_index,
+                    "task_type": t.task_type.value,
+                    "payload": dict(t.payload) if t.payload else {},
+                    "evaluation_mode": (
+                        t.rubric.evaluation_mode.value if t.rubric else None
+                    ),
+                    "criteria": list(t.rubric.criteria)
+                    if t.rubric and t.rubric.criteria
+                    else [],
+                    "metadata": (
+                        dict(t.rubric.rubric_metadata)
+                        if t.rubric and t.rubric.rubric_metadata
+                        else {}
+                    ),
+                }
+                for t in tasks
+            ],
+        }
+        rubric_canonical = json.dumps(
+            rubric_payload, sort_keys=True, separators=(",", ":"), default=str
+        )
+        rubric_hash = hashlib.sha256(rubric_canonical.encode("utf-8")).hexdigest()
+
+        # 2. Submission snapshot: submissions for this attempt
+        subs_stmt = (
+            select(TaskSubmission)
+            .where(TaskSubmission.attempt_id == attempt.id)
+            .order_by(TaskSubmission.task_id.asc())
+        )
+        subs = list(self.db.execute(subs_stmt).scalars().all())
+        submission_payload = {
+            "attempt_id": str(attempt.id),
+            "attempt_number": attempt.attempt_number,
+            "submissions": [
+                {
+                    "task_id": str(s.task_id),
+                    "revision": s.revision,
+                    "status": s.status.value,
+                    "payload": (
+                        dict(s.submission_payload) if s.submission_payload else {}
+                    ),
+                }
+                for s in subs
+            ],
+        }
+        sub_canonical = json.dumps(
+            submission_payload, sort_keys=True, separators=(",", ":"), default=str
+        )
+        submission_hash = hashlib.sha256(sub_canonical.encode("utf-8")).hexdigest()
+
+        return rubric_hash, submission_hash
+
     def submit_attempt(
         self, attempt_id: uuid.UUID, user_id: uuid.UUID
     ) -> AssessmentAttempt:
         """
-        Submits an attempt for evaluation.
+        Submits an attempt for evaluation and enqueues an EvaluationRun atomically.
         - Universal Lock Order: Locks parent AssessmentAttempt row, serializing cleanly against concurrent autosaves.
-        - Idempotent: returns existing attempt if already SUBMITTED.
+        - Idempotent: returns existing attempt if already SUBMITTED or in subsequent evaluation states.
         - Validates that the attempt is IN_PROGRESS and within allowed time (+ grace period).
+        - Enqueues an initial EvaluationRun in PENDING status under the same transaction.
         """
         read_attempt = self.attempt_repo.get_candidate_attempt(
             attempt_id, user_id, for_update=False
@@ -634,7 +719,12 @@ class AssessmentAttemptService:
                 f"Assessment attempt '{attempt_id}' was not found for this candidate."
             )
 
-        if read_attempt.status == AttemptStatus.SUBMITTED:
+        if read_attempt.status in (
+            AttemptStatus.SUBMITTED,
+            AttemptStatus.EVALUATING,
+            AttemptStatus.EVALUATED,
+            AttemptStatus.MANUAL_REVIEW_PENDING,
+        ):
             return read_attempt
 
         if read_attempt.status != AttemptStatus.IN_PROGRESS:
@@ -644,7 +734,12 @@ class AssessmentAttemptService:
 
         if self._is_expired(read_attempt):
             res_attempt = self._apply_expiration(read_attempt)
-            if res_attempt.status == AttemptStatus.SUBMITTED:
+            if res_attempt.status in (
+                AttemptStatus.SUBMITTED,
+                AttemptStatus.EVALUATING,
+                AttemptStatus.EVALUATED,
+                AttemptStatus.MANUAL_REVIEW_PENDING,
+            ):
                 return res_attempt
             if res_attempt.status != AttemptStatus.IN_PROGRESS:
                 raise AttemptStateError(
@@ -659,7 +754,12 @@ class AssessmentAttemptService:
                 f"Assessment attempt '{attempt_id}' was not found for this candidate."
             )
 
-        if attempt.status == AttemptStatus.SUBMITTED:
+        if attempt.status in (
+            AttemptStatus.SUBMITTED,
+            AttemptStatus.EVALUATING,
+            AttemptStatus.EVALUATED,
+            AttemptStatus.MANUAL_REVIEW_PENDING,
+        ):
             return attempt
 
         if attempt.status != AttemptStatus.IN_PROGRESS:
@@ -670,6 +770,24 @@ class AssessmentAttemptService:
         now = datetime.now(UTC)
         attempt.status = AttemptStatus.SUBMITTED
         attempt.submitted_at = now
+
+        # Enqueue EvaluationRun atomically if none exists yet
+        run_repo = EvaluationRunRepository(self.db)
+        existing_runs = run_repo.list_runs_for_attempt(attempt.id)
+        if not existing_runs:
+            rubric_hash, submission_hash = self._compute_snapshot_hashes(attempt)
+            eval_run = EvaluationRun(
+                attempt_id=attempt.id,
+                assessment_definition_id=attempt.assessment_definition_id,
+                run_number=1,
+                status=EvaluationRunStatus.PENDING,
+                evaluator_name="standard_assessment_evaluator",
+                evaluator_version="v1.0.0",
+                schema_version=1,
+                rubric_snapshot_hash=rubric_hash,
+                submission_snapshot_hash=submission_hash,
+            )
+            run_repo.create_run(eval_run)
 
         self.db.flush()
         self.db.commit()

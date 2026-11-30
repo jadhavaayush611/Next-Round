@@ -215,6 +215,116 @@ SEED_ASSESSMENTS: list[dict[str, Any]] = [
             }
         ],
     },
+    {
+        "identifier": "python-memory-and-gil-mcq",
+        "version": 1,
+        "title": "Python Memory Model & GIL Concurrency Assessment",
+        "description": "Knowledge and conceptual MCQ evaluation covering Python memory allocation, reference counting, cyclic garbage collection, and GIL dynamics.",
+        "assessment_type": AssessmentType.CONCEPTUAL_KNOWLEDGE,
+        "difficulty": AssessmentDifficulty.INTERMEDIATE,
+        "duration_minutes": 20,
+        "status": AssessmentStatus.PUBLISHED,
+        "tasks": [
+            {
+                "identifier": "task-py-gil-single-choice",
+                "order_index": 0,
+                "task_type": TaskType.MULTIPLE_CHOICE,
+                "title": "Global Interpreter Lock (GIL) Execution Mechanics",
+                "prompt": "Which statement accurately describes how the Global Interpreter Lock (GIL) regulates CPython thread execution?",
+                "payload": {
+                    "choices": [
+                        {
+                            "id": "opt-1",
+                            "text": "The GIL allows multiple native threads to execute Python bytecode in parallel on multi-core processors.",
+                        },
+                        {
+                            "id": "opt-2",
+                            "text": "The GIL serializes CPython bytecode execution so that only one thread executes Python bytecode at a time, but I/O operations release the lock.",
+                        },
+                        {
+                            "id": "opt-3",
+                            "text": "The GIL prevents operating system context switching between threads entirely.",
+                        },
+                        {
+                            "id": "opt-4",
+                            "text": "The GIL automatically parallelizes pure Python CPU-bound for-loops across all available cores.",
+                        },
+                    ],
+                    "multi_select": False,
+                },
+                "task_metadata": {
+                    "estimated_time_minutes": 10,
+                },
+                "competency_identifier": "comp-py-memory-gil",
+                "rubric": {
+                    "evaluation_mode": EvaluationMode.AUTOMATED,
+                    "criteria": [
+                        {
+                            "criterion_id": "crit-py-gil-mechanics",
+                            "name": "GIL Thread Execution Semantics",
+                            "description": "Evaluates understanding of GIL single-thread bytecode serialization and I/O lock release.",
+                            "eval_type": "CONFORMANCE",
+                            "guidelines": [
+                                "Correct selection requires understanding bytecode serialization and I/O release."
+                            ],
+                        }
+                    ],
+                    "rubric_metadata": {
+                        "correct_option_ids": ["opt-2"],
+                    },
+                },
+            },
+            {
+                "identifier": "task-py-gc-multi-choice",
+                "order_index": 1,
+                "task_type": TaskType.MULTIPLE_CHOICE,
+                "title": "Python Garbage Collection and Memory Management",
+                "prompt": "Which of the following statements regarding CPython memory management and cyclic garbage collection are correct? (Select all that apply)",
+                "payload": {
+                    "choices": [
+                        {
+                            "id": "opt-gc-1",
+                            "text": "Reference counting is the primary mechanism for object deallocation in CPython.",
+                        },
+                        {
+                            "id": "opt-gc-2",
+                            "text": "Reference counting alone immediately deallocates self-referential cyclic object graphs.",
+                        },
+                        {
+                            "id": "opt-gc-3",
+                            "text": "The generational garbage collector detects and reclaims unreachable reference cycles.",
+                        },
+                        {
+                            "id": "opt-gc-4",
+                            "text": "Small objects (up to 512 bytes) are managed by pymalloc using arenas, pools, and blocks.",
+                        },
+                    ],
+                    "multi_select": True,
+                },
+                "task_metadata": {
+                    "estimated_time_minutes": 10,
+                },
+                "competency_identifier": "comp-py-memory-gil",
+                "rubric": {
+                    "evaluation_mode": EvaluationMode.AUTOMATED,
+                    "criteria": [
+                        {
+                            "criterion_id": "crit-py-gc-mechanics",
+                            "name": "Generational GC & Pymalloc Understanding",
+                            "description": "Evaluates knowledge of reference counting, generational cyclic garbage collection, and pymalloc sub-allocators.",
+                            "eval_type": "CONFORMANCE",
+                            "guidelines": [
+                                "Requires selecting options opt-gc-1, opt-gc-3, and opt-gc-4."
+                            ],
+                        }
+                    ],
+                    "rubric_metadata": {
+                        "correct_option_ids": ["opt-gc-1", "opt-gc-3", "opt-gc-4"],
+                    },
+                },
+            },
+        ],
+    },
 ]
 
 

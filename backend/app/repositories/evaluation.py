@@ -6,6 +6,7 @@ from typing import Any
 from sqlalchemy import case, cast, func, select, update
 from sqlalchemy.orm import Session, selectinload
 
+from app.models.assessment_attempt import AssessmentAttempt, AttemptStatus
 from app.models.evaluation import (
     CriterionEvaluation,
     EvaluationRun,
@@ -291,6 +292,8 @@ class EvaluationRunRepository(BaseRepository[EvaluationRun]):
         """
         Marks run as permanently FAILED.
         Fencing check: Fails if lease_token does not match.
+        Resets parent attempt status from EVALUATING to SUBMITTED if and only if
+        the run transition succeeds under the lease fence.
         """
         now = datetime.now(UTC)
         stmt = (
@@ -310,10 +313,23 @@ class EvaluationRunRepository(BaseRepository[EvaluationRun]):
                 worker_id=None,
                 updated_at=now,
             )
+            .returning(self.model.attempt_id)
         )
-        result = self.db.execute(stmt)
+        attempt_id = self.db.execute(stmt).scalar_one_or_none()
+        if attempt_id is None:
+            return False
+
+        # Reset parent attempt from EVALUATING back to SUBMITTED only when fenced transition succeeded
+        self.db.execute(
+            update(AssessmentAttempt)
+            .where(
+                AssessmentAttempt.id == attempt_id,
+                AssessmentAttempt.status == AttemptStatus.EVALUATING,
+            )
+            .values(status=AttemptStatus.SUBMITTED, updated_at=now)
+        )
         self.db.flush()
-        return bool(getattr(result, "rowcount", 0) > 0)
+        return True
 
     def retry_run(
         self,
@@ -327,6 +343,8 @@ class EvaluationRunRepository(BaseRepository[EvaluationRun]):
         If delivery_attempts >= max_delivery_attempts, transitions directly to FAILED (terminal failure),
         preventing runs from becoming permanently stranded in PENDING.
         Fencing check: Predicates on matching lease_token and status=RUNNING.
+        Resets parent attempt status from EVALUATING to SUBMITTED if and only if
+        the run transition succeeds under the lease fence.
         """
         now = datetime.now(UTC)
         backoff_until = now + timedelta(seconds=backoff_seconds)
@@ -381,10 +399,23 @@ class EvaluationRunRepository(BaseRepository[EvaluationRun]):
                 error_message=error_msg_case,
                 updated_at=now,
             )
+            .returning(self.model.attempt_id)
         )
-        result = self.db.execute(stmt)
+        attempt_id = self.db.execute(stmt).scalar_one_or_none()
+        if attempt_id is None:
+            return False
+
+        # Reset parent attempt from EVALUATING back to SUBMITTED only when fenced transition succeeded
+        self.db.execute(
+            update(AssessmentAttempt)
+            .where(
+                AssessmentAttempt.id == attempt_id,
+                AssessmentAttempt.status == AttemptStatus.EVALUATING,
+            )
+            .values(status=AttemptStatus.SUBMITTED, updated_at=now)
+        )
         self.db.flush()
-        return bool(getattr(result, "rowcount", 0) > 0)
+        return True
 
     def reap_stale_exhausted_runs(self) -> int:
         """
@@ -392,6 +423,8 @@ class EvaluationRunRepository(BaseRepository[EvaluationRun]):
         1. Runs in RUNNING whose leases expired and have delivery_attempts >= max_delivery_attempts.
         2. Runs in PENDING that have delivery_attempts >= max_delivery_attempts (safety net for stranded pending runs).
         Transitions them to FAILED, preventing permanently hung or unprocessable jobs.
+        Resets parent attempts in EVALUATING back to SUBMITTED if and only if
+        the run transition succeeds.
         """
         now = datetime.now(UTC)
         stmt = (
@@ -423,10 +456,24 @@ class EvaluationRunRepository(BaseRepository[EvaluationRun]):
                 worker_id=None,
                 updated_at=now,
             )
+            .returning(self.model.attempt_id)
         )
-        result = self.db.execute(stmt)
+        reaped_attempt_ids = list(self.db.execute(stmt).scalars().all())
+        if not reaped_attempt_ids:
+            return 0
+
+        # Reset parent attempts from EVALUATING back to SUBMITTED only for runs actually transitioned
+        unique_attempt_ids = list(set(reaped_attempt_ids))
+        self.db.execute(
+            update(AssessmentAttempt)
+            .where(
+                AssessmentAttempt.id.in_(unique_attempt_ids),
+                AssessmentAttempt.status == AttemptStatus.EVALUATING,
+            )
+            .values(status=AttemptStatus.SUBMITTED, updated_at=now)
+        )
         self.db.flush()
-        return int(getattr(result, "rowcount", 0))
+        return len(reaped_attempt_ids)
 
     def persist_evaluation_results(
         self,
@@ -457,7 +504,7 @@ class EvaluationRunRepository(BaseRepository[EvaluationRun]):
         try:
             with self.db.begin_nested():
                 # 1. Validate fence and acquire exclusive lock on parent EvaluationRun first
-                lock_stmt = select(self.model.id).where(
+                lock_stmt = select(self.model.id, self.model.attempt_id).where(
                     self.model.id == run_id,
                     self.model.lease_token == lease_token,
                     self.model.status == EvaluationRunStatus.RUNNING,
@@ -466,9 +513,10 @@ class EvaluationRunRepository(BaseRepository[EvaluationRun]):
                 if bind and bind.dialect.name == "postgresql":
                     lock_stmt = lock_stmt.with_for_update()
 
-                locked_run_id = self.db.execute(lock_stmt).scalar_one_or_none()
-                if not locked_run_id:
+                locked_row = self.db.execute(lock_stmt).first()
+                if not locked_row:
                     return False
+                _locked_run_id, attempt_id = locked_row[0], locked_row[1]
 
                 # 2. Persist child records while holding the parent lock
                 for item in task_evaluations:
@@ -490,6 +538,27 @@ class EvaluationRunRepository(BaseRepository[EvaluationRun]):
                 if not fenced_ok:
                     raise ValueError(
                         f"Worker lease fence validation failed during completion for run '{run_id}'."
+                    )
+
+                # 4. Synchronize parent AssessmentAttempt status
+                now = datetime.now(UTC)
+                if final_status == EvaluationRunStatus.COMPLETED:
+                    new_attempt_status = AttemptStatus.EVALUATED
+                elif final_status == EvaluationRunStatus.AWAITING_MANUAL_REVIEW:
+                    new_attempt_status = AttemptStatus.MANUAL_REVIEW_PENDING
+                else:
+                    new_attempt_status = None
+
+                if new_attempt_status is not None:
+                    self.db.execute(
+                        update(AssessmentAttempt)
+                        .where(
+                            AssessmentAttempt.id == attempt_id,
+                            AssessmentAttempt.status.in_(
+                                [AttemptStatus.SUBMITTED, AttemptStatus.EVALUATING]
+                            ),
+                        )
+                        .values(status=new_attempt_status, updated_at=now)
                     )
 
             self.db.flush()

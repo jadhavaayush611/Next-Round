@@ -23,7 +23,7 @@ from app.models.evaluation import (
     ParticipationStatus,
     TaskEvaluation,
 )
-from app.models.evaluation_rubric import EvaluationMode
+from app.models.evaluation_rubric import EvaluationMode, EvaluationRubric
 from app.models.task_submission import TaskSubmission, TaskSubmissionStatus
 from app.models.user import User
 from app.repositories.evaluation import (
@@ -733,3 +733,374 @@ def test_postgres_harness_socket_unreachable_behavior() -> None:
     assert reachable is False
     assert reason is not None
     assert "unreachable" in reason
+
+
+@pytest.mark.postgres
+def test_postgres_mcq_submission_hook_and_lifecycle(
+    postgres_session_factory: sessionmaker[Session],
+) -> None:
+    """
+    Verifies the Milestone 4.4a submission hook, FIFO claim (FOR UPDATE SKIP LOCKED),
+    and parent attempt status progression (IN_PROGRESS -> SUBMITTED -> EVALUATING -> EVALUATED)
+    under real PostgreSQL with schema isolation.
+    """
+    from app.services.assessment_attempt_service import AssessmentAttemptService
+    from app.workers.worker import EvaluationWorker
+
+    with postgres_session_factory() as session:
+        # 1. Create candidate, definition, MCQ task, and rubric
+        uid = uuid.uuid4().hex[:8]
+        user = User(
+            email=f"pg_mcq_{uid}@nextround.in",
+            name=f"PG User {uid}",
+            hashed_password="hashed_pwd",
+            username=f"pg_mcq_{uid}",
+        )
+        session.add(user)
+        session.flush()
+
+        definition = AssessmentDefinition(
+            identifier=f"pg-mcq-def-{uid}",
+            version=1,
+            title=f"PG MCQ Def {uid}",
+            description="Testing PostgreSQL MCQ lifecycle.",
+            assessment_type=AssessmentType.CONCEPTUAL_KNOWLEDGE,
+            difficulty=AssessmentDifficulty.INTERMEDIATE,
+            duration_minutes=30,
+            status=AssessmentStatus.PUBLISHED,
+        )
+        session.add(definition)
+        session.flush()
+
+        task = AssessmentTask(
+            assessment_definition_id=definition.id,
+            identifier="task-pg-mcq-1",
+            order_index=0,
+            task_type=TaskType.MULTIPLE_CHOICE,
+            title="PG MCQ Task",
+            prompt="Select the correct option.",
+            payload={
+                "choices": [
+                    {"id": "opt-1", "text": "Wrong"},
+                    {"id": "opt-2", "text": "Correct Option"},
+                ],
+                "multi_select": False,
+            },
+            task_metadata={},
+        )
+        session.add(task)
+        session.flush()
+
+        rubric = EvaluationRubric(
+            task_id=task.id,
+            evaluation_mode=EvaluationMode.AUTOMATED,
+            criteria=[
+                {
+                    "criterion_id": "crit-pg-mcq",
+                    "name": "Correctness",
+                    "description": "Select correct option.",
+                    "eval_type": "CONFORMANCE",
+                    "guidelines": ["Opt 2 is correct."],
+                }
+            ],
+            rubric_metadata={"correct_option_ids": ["opt-2"]},
+        )
+        session.add(rubric)
+        session.flush()
+
+        attempt = AssessmentAttempt(
+            user_id=user.id,
+            assessment_definition_id=definition.id,
+            status=AttemptStatus.IN_PROGRESS,
+            attempt_number=1,
+            started_at=datetime.now(UTC),
+        )
+        session.add(attempt)
+        session.flush()
+
+        submission = TaskSubmission(
+            attempt_id=attempt.id,
+            task_id=task.id,
+            assessment_definition_id=definition.id,
+            revision=1,
+            status=TaskSubmissionStatus.COMPLETED,
+            submission_payload={"selected_option_ids": ["opt-2"]},
+        )
+        session.add(submission)
+        session.commit()
+
+        # 2. Execute submission queue hook via AssessmentAttemptService
+        service = AssessmentAttemptService(session)
+        submitted_attempt = service.submit_attempt(attempt.id, user.id)
+        assert submitted_attempt.status == AttemptStatus.SUBMITTED
+
+        # Verify EvaluationRun row queued in PENDING under PostgreSQL
+        run_repo = EvaluationRunRepository(session)
+        runs = list(run_repo.list_runs_for_attempt(attempt.id))
+        assert len(runs) == 1
+        assert runs[0].status == EvaluationRunStatus.PENDING
+        assert runs[0].evaluator_name == "standard_assessment_evaluator"
+        assert len(runs[0].rubric_snapshot_hash) == 64
+        assert len(runs[0].submission_snapshot_hash) == 64
+
+    # 3. Worker claims and evaluates run under PostgreSQL session factory
+    worker = EvaluationWorker(
+        session_factory=postgres_session_factory,
+        worker_id=f"pg-worker-{uid}",
+        enabled=True,
+    )
+    processed = worker.poll_and_process_once()
+    assert processed is True
+
+    # 4. Verify completed state and atomic result persistence under PostgreSQL
+    with postgres_session_factory() as session:
+        final_attempt = session.get(AssessmentAttempt, attempt.id)
+        assert final_attempt is not None
+        assert final_attempt.status == AttemptStatus.EVALUATED
+
+        final_run = (
+            session.query(EvaluationRun)
+            .filter(EvaluationRun.attempt_id == attempt.id)
+            .one()
+        )
+        assert final_run.status == EvaluationRunStatus.COMPLETED
+
+        task_repo = TaskEvaluationRepository(session)
+        task_evals = list(task_repo.list_by_run_id(final_run.id))
+        assert len(task_evals) == 1
+        assert task_evals[0].is_automated_complete is True
+
+        crit_repo = CriterionEvaluationRepository(session)
+        crit_evals = list(crit_repo.list_by_task_evaluation_id(task_evals[0].id))
+        assert len(crit_evals) == 1
+        assert crit_evals[0].determination == CriterionDetermination.MET
+        assert crit_evals[0].observed_facts["is_correct"] is True
+
+
+@pytest.mark.postgres
+def test_postgres_stale_fail_run_cannot_reset_reclaimed_attempt(
+    postgres_session_factory: sessionmaker[Session],
+) -> None:
+    """
+    Verifies that a stale worker calling fail_run with an expired lease token
+    cannot reset the parent AssessmentAttempt after another worker reclaims the run.
+    """
+    with postgres_session_factory() as session:
+        _, definition, _, attempt, _ = _create_test_context(session)
+        repo = EvaluationRunRepository(session)
+
+        # Create pending run
+        initial_run = EvaluationRun(
+            attempt_id=attempt.id,
+            assessment_definition_id=definition.id,
+            run_number=1,
+            status=EvaluationRunStatus.PENDING,
+            evaluator_name="standard_assessment_evaluator",
+            evaluator_version="v1.0.0",
+            schema_version=1,
+            rubric_snapshot_hash="hash_r",
+            submission_snapshot_hash="hash_s",
+            delivery_attempts=0,
+            max_delivery_attempts=3,
+        )
+        repo.create_run(initial_run)
+        session.commit()
+
+        # 1. Worker 1 claims run
+        run, token_1 = repo.poll_and_claim_next_run(
+            worker_id="worker-1", lease_duration_seconds=1
+        )
+        assert run is not None
+        assert token_1 is not None
+
+        attempt.status = AttemptStatus.EVALUATING
+        session.commit()
+
+        # 2. Worker 1 lease expires; Worker 2 reclaims the run
+        run.lease_expires_at = datetime.now(UTC) - timedelta(seconds=10)
+        session.commit()
+
+        reclaimed_run, token_2 = repo.poll_and_claim_next_run(
+            worker_id="worker-2", lease_duration_seconds=300
+        )
+        assert reclaimed_run is not None
+        assert token_2 is not None
+        assert token_2 != token_1
+        session.commit()
+
+        # 3. Stale Worker 1 attempts to fail run using stale token_1
+        success = repo.fail_run(run.id, token_1, "Stale worker failed")
+        assert success is False
+        session.commit()
+
+        # 4. Verify parent attempt is NOT reset to SUBMITTED; it remains EVALUATING under Worker 2
+        session.refresh(attempt)
+        assert attempt.status == AttemptStatus.EVALUATING
+
+        # Verify run is still RUNNING under Worker 2
+        session.refresh(reclaimed_run)
+        assert reclaimed_run.status == EvaluationRunStatus.RUNNING
+        assert reclaimed_run.worker_id == "worker-2"
+        assert reclaimed_run.lease_token == token_2
+
+
+@pytest.mark.postgres
+def test_postgres_stale_retry_run_cannot_reset_reclaimed_attempt(
+    postgres_session_factory: sessionmaker[Session],
+) -> None:
+    """
+    Verifies that a stale worker calling retry_run with an expired lease token
+    cannot reset the parent AssessmentAttempt after another worker reclaims the run.
+    """
+    with postgres_session_factory() as session:
+        _, definition, _, attempt, _ = _create_test_context(session)
+        repo = EvaluationRunRepository(session)
+
+        # Create pending run
+        initial_run = EvaluationRun(
+            attempt_id=attempt.id,
+            assessment_definition_id=definition.id,
+            run_number=1,
+            status=EvaluationRunStatus.PENDING,
+            evaluator_name="standard_assessment_evaluator",
+            evaluator_version="v1.0.0",
+            schema_version=1,
+            rubric_snapshot_hash="hash_r",
+            submission_snapshot_hash="hash_s",
+            delivery_attempts=0,
+            max_delivery_attempts=3,
+        )
+        repo.create_run(initial_run)
+        session.commit()
+
+        # 1. Worker 1 claims run
+        run, token_1 = repo.poll_and_claim_next_run(
+            worker_id="worker-1", lease_duration_seconds=1
+        )
+        assert run is not None
+        assert token_1 is not None
+
+        attempt.status = AttemptStatus.EVALUATING
+        session.commit()
+
+        # 2. Worker 1 lease expires; Worker 2 reclaims the run
+        run.lease_expires_at = datetime.now(UTC) - timedelta(seconds=10)
+        session.commit()
+
+        reclaimed_run, token_2 = repo.poll_and_claim_next_run(
+            worker_id="worker-2", lease_duration_seconds=300
+        )
+        assert reclaimed_run is not None
+        assert token_2 is not None
+        assert token_2 != token_1
+        session.commit()
+
+        # 3. Stale Worker 1 attempts to retry run using stale token_1
+        success = repo.retry_run(
+            run.id, token_1, backoff_seconds=10, error_message="Stale retry"
+        )
+        assert success is False
+        session.commit()
+
+        # 4. Verify parent attempt remains EVALUATING under Worker 2
+        session.refresh(attempt)
+        assert attempt.status == AttemptStatus.EVALUATING
+
+        # Verify run is still RUNNING under Worker 2
+        session.refresh(reclaimed_run)
+        assert reclaimed_run.status == EvaluationRunStatus.RUNNING
+        assert reclaimed_run.worker_id == "worker-2"
+
+
+@pytest.mark.postgres
+def test_postgres_reaper_race_with_reclamation_does_not_reset_attempt(
+    postgres_session_factory: sessionmaker[Session],
+) -> None:
+    """
+    Verifies that the reaper does NOT reset an attempt when the run has an active,
+    unexpired lease (e.g. after reclamation).
+    """
+    with postgres_session_factory() as session:
+        _, definition, _, attempt, _ = _create_test_context(session)
+        repo = EvaluationRunRepository(session)
+
+        # Create run in RUNNING with delivery_attempts=3, but active unexpired lease
+        run = EvaluationRun(
+            attempt_id=attempt.id,
+            assessment_definition_id=definition.id,
+            run_number=1,
+            status=EvaluationRunStatus.RUNNING,
+            evaluator_name="standard_assessment_evaluator",
+            evaluator_version="v1.0.0",
+            schema_version=1,
+            rubric_snapshot_hash="hash_r",
+            submission_snapshot_hash="hash_s",
+            lease_token=uuid.uuid4(),
+            lease_expires_at=datetime.now(UTC) + timedelta(minutes=5),  # Active lease!
+            delivery_attempts=3,
+            max_delivery_attempts=3,
+            worker_id="active-worker",
+        )
+        repo.create_run(run)
+        attempt.status = AttemptStatus.EVALUATING
+        session.commit()
+
+        # Reaper runs
+        reaped_count = repo.reap_stale_exhausted_runs()
+        assert reaped_count == 0
+        session.commit()
+
+        # Verify parent attempt was NOT reset
+        session.refresh(attempt)
+        assert attempt.status == AttemptStatus.EVALUATING
+
+        session.refresh(run)
+        assert run.status == EvaluationRunStatus.RUNNING
+
+
+@pytest.mark.postgres
+def test_postgres_successful_fail_run_resets_evaluating_attempt(
+    postgres_session_factory: sessionmaker[Session],
+) -> None:
+    """
+    Verifies that a valid fail_run call successfully transitions the run to FAILED
+    and resets the parent attempt from EVALUATING to SUBMITTED within the same transaction.
+    """
+    with postgres_session_factory() as session:
+        _, definition, _, attempt, _ = _create_test_context(session)
+        repo = EvaluationRunRepository(session)
+
+        # Create pending run
+        initial_run = EvaluationRun(
+            attempt_id=attempt.id,
+            assessment_definition_id=definition.id,
+            run_number=1,
+            status=EvaluationRunStatus.PENDING,
+            evaluator_name="standard_assessment_evaluator",
+            evaluator_version="v1.0.0",
+            schema_version=1,
+            rubric_snapshot_hash="hash_r",
+            submission_snapshot_hash="hash_s",
+            delivery_attempts=0,
+            max_delivery_attempts=3,
+        )
+        repo.create_run(initial_run)
+        session.commit()
+
+        run, token = repo.poll_and_claim_next_run(worker_id="valid-worker")
+        assert run is not None
+        assert token is not None
+
+        attempt.status = AttemptStatus.EVALUATING
+        session.commit()
+
+        success = repo.fail_run(run.id, token, "Unrecoverable error")
+        assert success is True
+        session.commit()
+
+        session.refresh(attempt)
+        assert attempt.status == AttemptStatus.SUBMITTED
+
+        session.refresh(run)
+        assert run.status == EvaluationRunStatus.FAILED
+        assert run.error_message == "Unrecoverable error"

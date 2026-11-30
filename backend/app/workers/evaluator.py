@@ -163,3 +163,12 @@ class EvaluatorRegistry:
 
 
 default_evaluator_registry = EvaluatorRegistry()
+
+
+def _init_default_registry() -> None:
+    from app.workers.evaluators.standard import StandardAssessmentEvaluator
+
+    default_evaluator_registry.register(StandardAssessmentEvaluator())
+
+
+_init_default_registry()

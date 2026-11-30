@@ -2,11 +2,14 @@ import os
 import threading
 import uuid
 from collections.abc import Callable
+from datetime import UTC, datetime
 
 from loguru import logger
+from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from app.config.settings import settings
+from app.models.assessment_attempt import AssessmentAttempt, AttemptStatus
 from app.repositories.evaluation import EvaluationRunRepository
 from app.workers.evaluator import (
     ClaimedRunContext,
@@ -210,6 +213,16 @@ class EvaluationWorker:
                 return None
 
             context = ClaimedRunContext.from_run(run, lease_token)
+            # Transition parent AssessmentAttempt status from SUBMITTED to EVALUATING
+            now = datetime.now(UTC)
+            session.execute(
+                update(AssessmentAttempt)
+                .where(
+                    AssessmentAttempt.id == run.attempt_id,
+                    AssessmentAttempt.status == AttemptStatus.SUBMITTED,
+                )
+                .values(status=AttemptStatus.EVALUATING, updated_at=now)
+            )
             session.commit()
             return context
         except Exception as exc:
@@ -235,6 +248,10 @@ class EvaluationWorker:
             )
             self._fail_run(context, error_msg)
             return
+
+        # Propagate worker session factory to evaluator if supported
+        if hasattr(evaluator, "session_factory"):
+            evaluator.session_factory = self.session_factory
 
         # 2. Start Heartbeat Runner in independent sessions
         heartbeat = HeartbeatRunner(
