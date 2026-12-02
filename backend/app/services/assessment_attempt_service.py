@@ -13,13 +13,27 @@ from sqlalchemy.orm import Session, selectinload
 from app.models.assessment_attempt import AssessmentAttempt, AttemptStatus
 from app.models.assessment_definition import AssessmentStatus
 from app.models.assessment_task import AssessmentTask
-from app.models.evaluation import EvaluationRun, EvaluationRunStatus
+from app.models.evaluation import (
+    EvaluationRun,
+    EvaluationRunStatus,
+    ManualReviewStatus,
+    ParticipationStatus,
+)
+from app.models.evaluation_rubric import EvaluationMode
 from app.models.task_submission import TaskSubmission, TaskSubmissionStatus
 from app.repositories.assessment_attempt import AssessmentAttemptRepository
 from app.repositories.assessment_definition import AssessmentDefinitionRepository
 from app.repositories.assessment_task import AssessmentTaskRepository
 from app.repositories.evaluation import EvaluationRunRepository
 from app.repositories.task_submission import TaskSubmissionRepository
+from app.schemas.assessment import build_candidate_payload
+from app.schemas.evaluation_result import (
+    AttemptEvaluationDetailResponse,
+    AttemptEvaluationSummaryResponse,
+    CriterionResultResponse,
+    TaskEvaluationResultResponse,
+    sanitize_observed_facts,
+)
 from app.schemas.task_submission import (
     MAX_AGGREGATE_PAYLOAD_BYTES,
     MAX_SUBMISSION_PAYLOAD_BYTES,
@@ -127,6 +141,7 @@ class AssessmentAttemptService:
         self.submission_repo = TaskSubmissionRepository(db)
         self.definition_repo = AssessmentDefinitionRepository(db)
         self.task_repo = AssessmentTaskRepository(db)
+        self.evaluation_repo = EvaluationRunRepository(db)
 
     # ==========================================================================
     # Expiration Helpers
@@ -902,3 +917,383 @@ class AssessmentAttemptService:
             limit=limit,
             offset=offset,
         )
+
+    # ==========================================================================
+    # Candidate Results & Evaluation Projection (Phase 4.4b)
+    # ==========================================================================
+
+    def _build_task_evaluation_response(
+        self,
+        task: AssessmentTask,
+        attempt: AssessmentAttempt,
+        latest_run: EvaluationRun | None,
+    ) -> TaskEvaluationResultResponse:
+        """
+        Builds a candidate-safe task evaluation response.
+        Enforces lifecycle consistency, state-gating, payload sanitization,
+        criterion finality, and reviewer anonymity.
+        """
+        # 1. Derive actual task evaluation mode from rubric/task definition
+        eval_mode = EvaluationMode.AUTOMATED
+        if getattr(task, "rubric", None) and task.rubric.evaluation_mode:
+            eval_mode = task.rubric.evaluation_mode
+
+        # 2. Derive participation status from task submission
+        submission = next(
+            (s for s in (attempt.submissions or []) if s.task_id == task.id),
+            None,
+        )
+        is_attempted = (
+            submission is not None
+            and submission.status != TaskSubmissionStatus.NOT_STARTED
+        )
+        participation_status = (
+            ParticipationStatus.ATTEMPTED
+            if is_attempted
+            else ParticipationStatus.UNATTEMPTED
+        )
+
+        task_eval = None
+        if latest_run and latest_run.task_evaluations:
+            task_eval = next(
+                (te for te in latest_run.task_evaluations if te.task_id == task.id),
+                None,
+            )
+
+        if task_eval:
+            eval_mode = task_eval.evaluation_mode
+            if task_eval.participation_status:
+                participation_status = task_eval.participation_status
+
+        # 3. Candidate-safe task payload snapshot
+        raw_payload = (
+            task_eval.task_payload_snapshot
+            if task_eval and task_eval.task_payload_snapshot
+            else task.payload
+        )
+        safe_payload = build_candidate_payload(task.task_type, raw_payload)
+
+        # 4. Lifecycle consistency check:
+        # Results are ONLY exposed if attempt and latest_run are strictly consistent:
+        # - COMPLETED with EVALUATED
+        # - AWAITING_MANUAL_REVIEW with MANUAL_REVIEW_PENDING
+        is_consistent = latest_run is not None and (
+            (
+                latest_run.status == EvaluationRunStatus.COMPLETED
+                and attempt.status == AttemptStatus.EVALUATED
+            )
+            or (
+                latest_run.status == EvaluationRunStatus.AWAITING_MANUAL_REVIEW
+                and attempt.status == AttemptStatus.MANUAL_REVIEW_PENDING
+            )
+        )
+
+        if not is_consistent or not task_eval:
+            summary_msg = "Evaluation in progress."
+            if latest_run and latest_run.status == EvaluationRunStatus.FAILED:
+                summary_msg = "Evaluation encountered an issue."
+            elif latest_run and latest_run.status == EvaluationRunStatus.CANCELLED:
+                summary_msg = "Evaluation was cancelled."
+            elif (
+                latest_run
+                and latest_run.status
+                in (
+                    EvaluationRunStatus.COMPLETED,
+                    EvaluationRunStatus.AWAITING_MANUAL_REVIEW,
+                )
+                and not is_consistent
+            ):
+                summary_msg = "Evaluation pending synchronization."
+
+            return TaskEvaluationResultResponse(
+                task_id=task.id,
+                task_identifier=task.identifier,
+                order_index=task.order_index,
+                title=task.title,
+                task_type=task.task_type,
+                participation_status=participation_status,
+                evaluation_mode=eval_mode,
+                is_final=False,
+                task_payload=safe_payload,
+                summary=summary_msg,
+                candidate_feedback=None,
+                criteria=[],
+            )
+
+        # 5. Evaluate finality of this specific task
+        is_task_final = False
+        candidate_feedback = None
+        submitted_reviews = [
+            mr
+            for mr in (task_eval.manual_reviews or [])
+            if mr.status == ManualReviewStatus.SUBMITTED
+        ]
+
+        if task_eval.evaluation_mode == EvaluationMode.AUTOMATED:
+            is_task_final = bool(task_eval.is_automated_complete)
+        else:
+            # Manual or semi-automated task:
+            # Requires is_manual_complete AND at least one submitted review revision
+            if task_eval.is_manual_complete and submitted_reviews:
+                is_task_final = True
+                latest_mr = max(submitted_reviews, key=lambda r: r.revision)
+                candidate_feedback = latest_mr.candidate_feedback
+            else:
+                is_task_final = False
+
+        if not is_task_final:
+            summary = (
+                "Pending manual review."
+                if task_eval.evaluation_mode != EvaluationMode.AUTOMATED
+                else "Pending evaluation."
+            )
+            return TaskEvaluationResultResponse(
+                task_id=task.id,
+                task_identifier=task.identifier,
+                order_index=task.order_index,
+                title=task.title,
+                task_type=task.task_type,
+                participation_status=participation_status,
+                evaluation_mode=eval_mode,
+                is_final=False,
+                task_payload=safe_payload,
+                summary=summary,
+                candidate_feedback=None,
+                criteria=[],
+            )
+
+        # 6. Build criterion responses for finalized task
+        criteria_responses: list[CriterionResultResponse] = []
+        meta_map: dict[str, tuple[str | None, str | None]] = {}
+        automated_criterion_ids: set[str] = set()
+
+        for item in task_eval.rubric_criteria_snapshot or []:
+            if isinstance(item, dict):
+                cid = item.get("criterion_id") or item.get("id")
+                if cid and isinstance(cid, str) and cid.strip():
+                    cid_clean = cid.strip()
+                    meta_map[cid_clean] = (
+                        item.get("name"),
+                        item.get("description"),
+                    )
+                    if (
+                        item.get("evaluation_mode") == EvaluationMode.AUTOMATED.value
+                        or item.get("is_automated") is True
+                    ):
+                        automated_criterion_ids.add(cid_clean)
+
+        if isinstance(task_eval.rubric_metadata_snapshot, dict):
+            raw_auto_ids = task_eval.rubric_metadata_snapshot.get(
+                "automated_criterion_ids"
+            )
+            if isinstance(raw_auto_ids, list):
+                for raw_cid in raw_auto_ids:
+                    if isinstance(raw_cid, str) and raw_cid.strip():
+                        automated_criterion_ids.add(raw_cid.strip())
+
+        if task_eval.evaluation_mode == EvaluationMode.AUTOMATED:
+            # Only expose CriterionEvaluation rows where is_final is True
+            for ce in task_eval.criterion_evaluations or []:
+                if not ce.is_final:
+                    continue
+                name, desc = meta_map.get(ce.criterion_id, (None, None))
+                criteria_responses.append(
+                    CriterionResultResponse(
+                        criterion_id=ce.criterion_id,
+                        name=name,
+                        description=desc,
+                        determination=ce.determination,
+                        rationale=ce.rationale,
+                        observed_facts=sanitize_observed_facts(ce.observed_facts),
+                        is_final=True,
+                    )
+                )
+        else:
+            # Sourced strictly from the latest submitted review revision
+            latest_mr = max(submitted_reviews, key=lambda r: r.revision)
+            for mcr in latest_mr.criterion_reviews or []:
+                name, desc = meta_map.get(mcr.criterion_id, (None, None))
+                criteria_responses.append(
+                    CriterionResultResponse(
+                        criterion_id=mcr.criterion_id,
+                        name=name,
+                        description=desc,
+                        determination=mcr.determination,
+                        rationale="Evaluated via manual review.",
+                        observed_facts={},
+                        is_final=True,
+                    )
+                )
+
+            # In semi-automated mode, include finalized automated criteria ONLY when
+            # explicitly identified as automated by the rubric definition.
+            if task_eval.evaluation_mode == EvaluationMode.RUBRIC_SEMI_AUTOMATED:
+                manual_cids = {
+                    mcr.criterion_id for mcr in (latest_mr.criterion_reviews or [])
+                }
+                for ce in task_eval.criterion_evaluations or []:
+                    if (
+                        ce.is_final
+                        and ce.criterion_id in automated_criterion_ids
+                        and ce.criterion_id not in manual_cids
+                    ):
+                        name, desc = meta_map.get(ce.criterion_id, (None, None))
+                        criteria_responses.append(
+                            CriterionResultResponse(
+                                criterion_id=ce.criterion_id,
+                                name=name,
+                                description=desc,
+                                determination=ce.determination,
+                                rationale=ce.rationale,
+                                observed_facts=sanitize_observed_facts(
+                                    ce.observed_facts
+                                ),
+                                is_final=True,
+                            )
+                        )
+
+        safe_summary = (
+            "Manual review complete."
+            if task_eval.evaluation_mode == EvaluationMode.RUBRIC_MANUAL
+            else "Evaluation complete."
+        )
+
+        return TaskEvaluationResultResponse(
+            task_id=task.id,
+            task_identifier=task.identifier,
+            order_index=task.order_index,
+            title=task.title,
+            task_type=task.task_type,
+            participation_status=participation_status,
+            evaluation_mode=eval_mode,
+            is_final=True,
+            task_payload=safe_payload,
+            summary=safe_summary,
+            candidate_feedback=candidate_feedback,
+            criteria=criteria_responses,
+        )
+
+    def get_attempt_evaluation_detail(
+        self, attempt_id: uuid.UUID, user_id: uuid.UUID
+    ) -> AttemptEvaluationDetailResponse:
+        """
+        Retrieves complete candidate-safe evaluation details with task and criterion outcomes.
+        Strictly enforces candidate ownership (404), state gating, and anti-leakage filters.
+        """
+        attempt = self.attempt_repo.get_by_id(attempt_id)
+        if not attempt or attempt.user_id != user_id:
+            raise AttemptNotFoundError(
+                f"Assessment attempt '{attempt_id}' was not found."
+            )
+
+        if attempt.status in (AttemptStatus.INITIALIZED, AttemptStatus.IN_PROGRESS):
+            raise AttemptStateError(
+                f"Assessment attempt '{attempt_id}' has not been submitted for evaluation."
+            )
+
+        definition = attempt.assessment_definition
+        sorted_tasks = sorted(
+            definition.tasks or [], key=lambda t: (t.order_index, t.id)
+        )
+        latest_run = self.evaluation_repo.get_latest_run_with_details(attempt.id)
+
+        task_responses: list[TaskEvaluationResultResponse] = []
+        determinations_summary: dict[str, int] = {}
+        evaluated_tasks = 0
+
+        # Lifecycle consistency check:
+        # Results are ONLY exposed if attempt and latest_run are strictly consistent:
+        # - COMPLETED with EVALUATED
+        # - AWAITING_MANUAL_REVIEW with MANUAL_REVIEW_PENDING
+        is_lifecycle_consistent = latest_run is not None and (
+            (
+                latest_run.status == EvaluationRunStatus.COMPLETED
+                and attempt.status == AttemptStatus.EVALUATED
+            )
+            or (
+                latest_run.status == EvaluationRunStatus.AWAITING_MANUAL_REVIEW
+                and attempt.status == AttemptStatus.MANUAL_REVIEW_PENDING
+            )
+        )
+
+        if is_lifecycle_consistent:
+            for task in sorted_tasks:
+                task_res = self._build_task_evaluation_response(
+                    task, attempt, latest_run
+                )
+                task_responses.append(task_res)
+                if task_res.is_final:
+                    evaluated_tasks += 1
+                    for crit in task_res.criteria:
+                        det_val = crit.determination.value
+                        determinations_summary[det_val] = (
+                            determinations_summary.get(det_val, 0) + 1
+                        )
+
+        is_overall_final = (
+            is_lifecycle_consistent
+            and latest_run.status == EvaluationRunStatus.COMPLETED
+            and evaluated_tasks == len(sorted_tasks)
+            and len(sorted_tasks) > 0
+        )
+
+        summary = AttemptEvaluationSummaryResponse(
+            attempt_id=attempt.id,
+            assessment_definition_id=definition.id,
+            assessment_title=definition.title,
+            attempt_status=attempt.status,
+            evaluation_status=latest_run.status if latest_run else None,
+            run_number=latest_run.run_number if latest_run else None,
+            is_final=is_overall_final,
+            total_tasks=len(sorted_tasks),
+            evaluated_tasks=evaluated_tasks,
+            submitted_at=_ensure_utc(attempt.submitted_at),
+            evaluated_at=(
+                _ensure_utc(latest_run.completed_at)
+                if (
+                    latest_run
+                    and is_lifecycle_consistent
+                    and latest_run.status == EvaluationRunStatus.COMPLETED
+                )
+                else None
+            ),
+            determinations_summary=determinations_summary,
+        )
+
+        return AttemptEvaluationDetailResponse(summary=summary, tasks=task_responses)
+
+    def get_attempt_evaluation_summary(
+        self, attempt_id: uuid.UUID, user_id: uuid.UUID
+    ) -> AttemptEvaluationSummaryResponse:
+        """
+        Retrieves candidate-safe attempt evaluation summary.
+        """
+        detail = self.get_attempt_evaluation_detail(attempt_id, user_id)
+        return detail.summary
+
+    def get_task_evaluation_result(
+        self, attempt_id: uuid.UUID, task_id: uuid.UUID, user_id: uuid.UUID
+    ) -> TaskEvaluationResultResponse:
+        """
+        Retrieves candidate-safe evaluation result for an individual task within an attempt.
+        """
+        attempt = self.attempt_repo.get_by_id(attempt_id)
+        if not attempt or attempt.user_id != user_id:
+            raise AttemptNotFoundError(
+                f"Assessment attempt '{attempt_id}' was not found."
+            )
+
+        if attempt.status in (AttemptStatus.INITIALIZED, AttemptStatus.IN_PROGRESS):
+            raise AttemptStateError(
+                f"Assessment attempt '{attempt_id}' has not been submitted for evaluation."
+            )
+
+        definition = attempt.assessment_definition
+        task = next((t for t in (definition.tasks or []) if t.id == task_id), None)
+        if not task:
+            raise TaskNotFoundError(
+                f"Task '{task_id}' does not belong to assessment attempt '{attempt_id}'."
+            )
+
+        latest_run = self.evaluation_repo.get_latest_run_with_details(attempt.id)
+        return self._build_task_evaluation_response(task, attempt, latest_run)

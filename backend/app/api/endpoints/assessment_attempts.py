@@ -9,6 +9,11 @@ from app.models.assessment_attempt import AttemptStatus
 from app.models.assessment_definition import AssessmentStatus
 from app.models.user import User
 from app.repositories.assessment_definition import AssessmentDefinitionRepository
+from app.schemas.evaluation_result import (
+    AttemptEvaluationDetailResponse,
+    AttemptEvaluationSummaryResponse,
+    TaskEvaluationResultResponse,
+)
 from app.schemas.task_submission import (
     AssessmentAttemptListResponse,
     AssessmentAttemptResponse,
@@ -355,3 +360,113 @@ def abandon_attempt(
             detail=str(exc),
         ) from exc
     return AssessmentAttemptResponse.from_orm_attempt(attempt)
+
+
+@router.get(
+    "/attempts/{attempt_id}/results",
+    response_model=AttemptEvaluationSummaryResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Get candidate assessment attempt evaluation summary",
+    description=(
+        "Retrieves a candidate-safe evaluation summary for an assessment attempt. "
+        "Strictly enforces candidate ownership (404 on cross-user access). "
+        "Returns 409 Conflict if attempt is not yet submitted for evaluation. "
+        "Never exposes answer keys, rubric metadata, worker internals, or stack traces."
+    ),
+)
+def get_attempt_evaluation_summary(
+    attempt_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> AttemptEvaluationSummaryResponse:
+    """Fetch candidate evaluation summary."""
+    service = AssessmentAttemptService(db)
+    try:
+        return service.get_attempt_evaluation_summary(
+            attempt_id=attempt_id, user_id=current_user.id
+        )
+    except AttemptNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Assessment attempt '{attempt_id}' was not found.",
+        ) from exc
+    except AttemptStateError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+
+@router.get(
+    "/attempts/{attempt_id}/results/tasks",
+    response_model=AttemptEvaluationDetailResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Get candidate assessment attempt evaluation details",
+    description=(
+        "Retrieves candidate-safe task-level and criterion-level outcomes for an attempt. "
+        "Sanitizes task payloads against candidate schemas. "
+        "During pending or failed evaluation states, task results are withheld. "
+        "During AWAITING_MANUAL_REVIEW, only finalized automated tasks and submitted "
+        "manual review feedback are exposed; draft reviews and reviewer identity are never returned."
+    ),
+)
+def get_attempt_evaluation_detail(
+    attempt_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> AttemptEvaluationDetailResponse:
+    """Fetch full candidate evaluation detail with tasks and criteria."""
+    service = AssessmentAttemptService(db)
+    try:
+        return service.get_attempt_evaluation_detail(
+            attempt_id=attempt_id, user_id=current_user.id
+        )
+    except AttemptNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Assessment attempt '{attempt_id}' was not found.",
+        ) from exc
+    except AttemptStateError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+
+@router.get(
+    "/attempts/{attempt_id}/results/tasks/{task_id}",
+    response_model=TaskEvaluationResultResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Get candidate task evaluation result",
+    description=(
+        "Retrieves candidate-safe evaluation result for a specific task within an attempt. "
+        "Sanitizes task payload and suppresses reviewer identity, private notes, and answer keys."
+    ),
+)
+def get_task_evaluation_result(
+    attempt_id: uuid.UUID,
+    task_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> TaskEvaluationResultResponse:
+    """Fetch single task evaluation result."""
+    service = AssessmentAttemptService(db)
+    try:
+        return service.get_task_evaluation_result(
+            attempt_id=attempt_id, task_id=task_id, user_id=current_user.id
+        )
+    except AttemptNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Assessment attempt '{attempt_id}' was not found.",
+        ) from exc
+    except TaskNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except AttemptStateError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc

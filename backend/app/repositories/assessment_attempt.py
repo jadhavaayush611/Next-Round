@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.models.assessment_attempt import AssessmentAttempt, AttemptStatus
 from app.models.assessment_definition import AssessmentDefinition
+from app.models.assessment_task import AssessmentTask
 from app.repositories.base import BaseRepository
 
 
@@ -39,9 +40,9 @@ class AssessmentAttemptRepository(BaseRepository[AssessmentAttempt]):
             select(self.model)
             .options(
                 selectinload(self.model.submissions),
-                selectinload(self.model.assessment_definition).selectinload(
-                    AssessmentDefinition.tasks
-                ),
+                selectinload(self.model.assessment_definition)
+                .selectinload(AssessmentDefinition.tasks)
+                .selectinload(AssessmentTask.rubric),
             )
             .where(self.model.id == attempt_id)
         )
@@ -63,9 +64,9 @@ class AssessmentAttemptRepository(BaseRepository[AssessmentAttempt]):
             select(self.model)
             .options(
                 selectinload(self.model.submissions),
-                selectinload(self.model.assessment_definition).selectinload(
-                    AssessmentDefinition.tasks
-                ),
+                selectinload(self.model.assessment_definition)
+                .selectinload(AssessmentDefinition.tasks)
+                .selectinload(AssessmentTask.rubric),
             )
             .where(
                 self.model.id == attempt_id,

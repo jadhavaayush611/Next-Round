@@ -101,6 +101,26 @@ class EvaluationRunRepository(BaseRepository[EvaluationRun]):
         )
         return self.db.execute(stmt).scalar_one_or_none()
 
+    def get_latest_run_with_details(
+        self, attempt_id: uuid.UUID
+    ) -> EvaluationRun | None:
+        """Fetch the most recent evaluation run with full task, criterion, and review relationships loaded."""
+        stmt = (
+            select(self.model)
+            .options(
+                selectinload(self.model.task_evaluations).selectinload(
+                    TaskEvaluation.criterion_evaluations
+                ),
+                selectinload(self.model.task_evaluations)
+                .selectinload(TaskEvaluation.manual_reviews)
+                .selectinload(ManualReview.criterion_reviews),
+            )
+            .where(self.model.attempt_id == attempt_id)
+            .order_by(self.model.run_number.desc())
+            .limit(1)
+        )
+        return self.db.execute(stmt).scalar_one_or_none()
+
     def list_runs_for_attempt(self, attempt_id: uuid.UUID) -> Sequence[EvaluationRun]:
         """Fetch all evaluation runs for an attempt ordered chronologically."""
         stmt = (
