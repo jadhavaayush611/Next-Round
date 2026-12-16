@@ -60,6 +60,18 @@ class EvidenceItemRepository(BaseRepository[EvidenceItem]):
         result = self.db.execute(query).scalar_one_or_none()
         return result or 0
 
+    def get_by_source_and_locator(
+        self, source_id: uuid.UUID, source_locator: str
+    ) -> EvidenceItem | None:
+        return (
+            self.db.query(EvidenceItem)
+            .filter(
+                EvidenceItem.evidence_source_id == source_id,
+                EvidenceItem.source_locator == source_locator,
+            )
+            .first()
+        )
+
     def update(self, db_obj: EvidenceItem, update_data: dict[str, Any]) -> EvidenceItem:
         """EvidenceItem records are immutable observations and cannot be edited."""
         raise NotImplementedError(

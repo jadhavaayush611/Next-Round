@@ -1663,3 +1663,345 @@ def test_postgres_concurrent_final_two_tasks_completion(
             final_attempt is not None
             and final_attempt.status == AttemptStatus.EVALUATED
         )
+
+
+@pytest.mark.postgres
+def test_postgres_concurrent_assessment_evidence_projection(
+    postgres_session_factory: sessionmaker[Session],
+) -> None:
+    """
+    Verifies concurrent projection of the same COMPLETED EvaluationRun under real
+    PostgreSQL row locks and uq_evidence_items_source_locator produces exactly one
+    EvidenceSource, EvidenceItem, VerificationResult, CandidateSkill, and link.
+    """
+    from sqlalchemy.exc import IntegrityError
+
+    from app.models.candidate_skill import CandidateSkill, CandidateSkillEvidence
+    from app.models.competency import Competency, CompetencyDimension
+    from app.models.evidence_item import EvidenceItem, EvidenceType
+    from app.models.evidence_source import EvidenceSource
+    from app.models.skill import Skill
+    from app.models.verification_result import VerificationEvidence, VerificationResult
+    from app.services.assessment_evidence_projection_service import (
+        AssessmentEvidenceProjectionService,
+    )
+
+    with postgres_session_factory() as setup_s:
+        user, definition, task, attempt, submission = _create_test_context(setup_s)
+        suffix = uuid.uuid4().hex[:8]
+        skill = Skill(
+            canonical_name=f"PGSkill_{suffix}",
+            category="BACKEND",
+        )
+        setup_s.add(skill)
+        setup_s.flush()
+        comp = Competency(
+            skill_id=skill.id,
+            identifier=f"pg-comp-{suffix}",
+            name=f"PG Comp {suffix}",
+            dimension=CompetencyDimension.KNOWLEDGE,
+            description="PG competency",
+        )
+        setup_s.add(comp)
+        setup_s.flush()
+        task.competency_id = comp.id
+
+        attempt.status = AttemptStatus.EVALUATED
+
+        run = EvaluationRun(
+            attempt_id=attempt.id,
+            assessment_definition_id=definition.id,
+            run_number=1,
+            status=EvaluationRunStatus.COMPLETED,
+            completed_at=datetime.now(UTC),
+            evaluator_name="test_pg_evaluator",
+            evaluator_version="v1.0.0",
+            schema_version=1,
+            rubric_snapshot_hash="hash",
+            submission_snapshot_hash="hash",
+        )
+        setup_s.add(run)
+        setup_s.flush()
+
+        te = TaskEvaluation(
+            evaluation_run_id=run.id,
+            attempt_id=attempt.id,
+            task_id=task.id,
+            assessment_definition_id=definition.id,
+            participation_status=ParticipationStatus.ATTEMPTED,
+            evaluation_mode=EvaluationMode.AUTOMATED,
+            is_automated_complete=True,
+            is_manual_complete=True,
+            task_payload_snapshot=task.payload,
+            rubric_criteria_snapshot=[{"id": "c1", "label": "C1"}],
+            rubric_metadata_snapshot={"correct_option_ids": ["a"]},
+            submission_payload_snapshot=submission.submission_payload,
+            evaluator_version="v1.0.0",
+            schema_version=1,
+            assignment_status=ReviewAssignmentStatus.FINALIZED,
+        )
+        setup_s.add(te)
+        setup_s.flush()
+        setup_s.add(
+            CriterionEvaluation(
+                task_evaluation_id=te.id,
+                criterion_id="c1",
+                determination=CriterionDetermination.MET,
+                rationale="Correct",
+                is_final=True,
+            )
+        )
+        setup_s.commit()
+        run_id = run.id
+        user_id = user.id
+        skill_id = skill.id
+        te_id = te.id
+
+    barrier = threading.Barrier(2)
+    results: list[tuple[int, int]] = []
+    errors: list[Exception] = []
+
+    def _project_worker() -> None:
+        try:
+            with postgres_session_factory() as s:
+                svc = AssessmentEvidenceProjectionService(s)
+                barrier.wait(timeout=5)
+                res = svc.project_completed_run(run_id)
+                s.commit()
+                results.append((res.projected_task_count, res.reused_task_count))
+        except Exception as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_project_worker)
+    t2 = threading.Thread(target=_project_worker)
+    t1.start()
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+
+    assert not errors, f"Concurrent projection failed: {errors}"
+    assert sorted(results) == [(0, 1), (1, 0)]
+
+    with postgres_session_factory() as check_s:
+        sources = (
+            check_s.query(EvidenceSource)
+            .filter(EvidenceSource.user_id == user_id)
+            .all()
+        )
+        assert len(sources) == 1
+        items = (
+            check_s.query(EvidenceItem)
+            .filter(EvidenceItem.evidence_source_id == sources[0].id)
+            .all()
+        )
+        assert len(items) == 1
+        vrs = (
+            check_s.query(VerificationResult)
+            .filter(VerificationResult.evidence_source_id == sources[0].id)
+            .all()
+        )
+        assert len(vrs) == 1
+        ve_links = (
+            check_s.query(VerificationEvidence)
+            .filter(VerificationEvidence.evidence_item_id == items[0].id)
+            .all()
+        )
+        assert len(ve_links) == 1
+        cs = (
+            check_s.query(CandidateSkill)
+            .filter(
+                CandidateSkill.user_id == user_id,
+                CandidateSkill.skill_id == skill_id,
+            )
+            .all()
+        )
+        assert len(cs) == 1
+        cse = (
+            check_s.query(CandidateSkillEvidence)
+            .filter(CandidateSkillEvidence.candidate_skill_id == cs[0].id)
+            .all()
+        )
+        assert len(cse) == 1
+
+        # Verify partial unique index uq_evidence_items_source_locator rejects direct duplicate insert
+        dup = EvidenceItem(
+            evidence_source_id=sources[0].id,
+            evidence_type=EvidenceType.ASSESSMENT_RESULT,
+            description="Duplicate",
+            source_locator=f"nextround://evaluations/runs/{run_id}/tasks/{te_id}",
+            observed_data={"dup": True},
+        )
+        check_s.add(dup)
+        with pytest.raises(IntegrityError):
+            check_s.flush()
+        check_s.rollback()
+
+
+@pytest.mark.postgres
+def test_postgres_concurrent_candidate_skill_creation_across_runs(
+    postgres_session_factory: sessionmaker[Session],
+) -> None:
+    """
+    Verifies on PostgreSQL that when two distinct COMPLETED EvaluationRuns for the
+    same candidate and same Skill are projected concurrently (different EvaluationRun
+    locks), both succeed, exactly one CandidateSkill exists, and both runs retain
+    independent EvidenceSources, EvidenceItems, VerificationResults, and links.
+    """
+    from app.models.candidate_skill import CandidateSkill, CandidateSkillEvidence
+    from app.models.competency import Competency, CompetencyDimension
+    from app.models.evidence_item import EvidenceItem
+    from app.models.evidence_source import EvidenceSource
+    from app.models.skill import Skill
+    from app.models.task_submission import TaskSubmission
+    from app.models.verification_result import VerificationResult
+    from app.services.assessment_evidence_projection_service import (
+        AssessmentEvidenceProjectionService,
+    )
+
+    with postgres_session_factory() as setup_s:
+        user, definition, task, attempt1, submission1 = _create_test_context(setup_s)
+        suffix = uuid.uuid4().hex[:8]
+        skill = Skill(
+            canonical_name=f"PGRaceSkill_{suffix}",
+            category="BACKEND",
+        )
+        setup_s.add(skill)
+        setup_s.flush()
+        comp = Competency(
+            skill_id=skill.id,
+            identifier=f"pg-race-comp-{suffix}",
+            name=f"PG Race Comp {suffix}",
+            dimension=CompetencyDimension.KNOWLEDGE,
+            description="PG race competency",
+        )
+        setup_s.add(comp)
+        setup_s.flush()
+        task.competency_id = comp.id
+
+        attempt1.status = AttemptStatus.EVALUATED
+        attempt2 = AssessmentAttempt(
+            user_id=user.id,
+            assessment_definition_id=definition.id,
+            status=AttemptStatus.EVALUATED,
+            attempt_number=2,
+            submitted_at=datetime.now(UTC),
+        )
+        setup_s.add(attempt2)
+        setup_s.flush()
+        submission2 = TaskSubmission(
+            attempt_id=attempt2.id,
+            task_id=task.id,
+            assessment_definition_id=definition.id,
+            submission_payload={"selected_option_ids": ["a"]},
+        )
+        setup_s.add(submission2)
+        setup_s.flush()
+
+        run_ids: list[uuid.UUID] = []
+        for att, sub in [(attempt1, submission1), (attempt2, submission2)]:
+            run = EvaluationRun(
+                attempt_id=att.id,
+                assessment_definition_id=definition.id,
+                run_number=1,
+                status=EvaluationRunStatus.COMPLETED,
+                completed_at=datetime.now(UTC),
+                evaluator_name="test_pg_evaluator",
+                evaluator_version="v1.0.0",
+                schema_version=1,
+                rubric_snapshot_hash="hash",
+                submission_snapshot_hash="hash",
+            )
+            setup_s.add(run)
+            setup_s.flush()
+            te = TaskEvaluation(
+                evaluation_run_id=run.id,
+                attempt_id=att.id,
+                task_id=task.id,
+                assessment_definition_id=definition.id,
+                participation_status=ParticipationStatus.ATTEMPTED,
+                evaluation_mode=EvaluationMode.AUTOMATED,
+                is_automated_complete=True,
+                is_manual_complete=True,
+                task_payload_snapshot=task.payload,
+                rubric_criteria_snapshot=[{"id": "c1", "label": "C1"}],
+                rubric_metadata_snapshot={"correct_option_ids": ["a"]},
+                submission_payload_snapshot=sub.submission_payload,
+                evaluator_version="v1.0.0",
+                schema_version=1,
+                assignment_status=ReviewAssignmentStatus.FINALIZED,
+            )
+            setup_s.add(te)
+            setup_s.flush()
+            setup_s.add(
+                CriterionEvaluation(
+                    task_evaluation_id=te.id,
+                    criterion_id="c1",
+                    determination=CriterionDetermination.MET,
+                    rationale="Correct",
+                    is_final=True,
+                )
+            )
+            run_ids.append(run.id)
+
+        setup_s.commit()
+        user_id = user.id
+        skill_id = skill.id
+        run1_id, run2_id = run_ids
+
+    barrier = threading.Barrier(2)
+    errors: list[Exception] = []
+
+    def _project(target_run_id: uuid.UUID) -> None:
+        try:
+            with postgres_session_factory() as s:
+                svc = AssessmentEvidenceProjectionService(s)
+                barrier.wait(timeout=5)
+                svc.project_completed_run(target_run_id)
+                s.commit()
+        except Exception as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_project, args=(run1_id,))
+    t2 = threading.Thread(target=_project, args=(run2_id,))
+    t1.start()
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+
+    assert not errors, f"Concurrent CandidateSkill race failed: {errors}"
+
+    with postgres_session_factory() as check_s:
+        sources = (
+            check_s.query(EvidenceSource)
+            .filter(EvidenceSource.user_id == user_id)
+            .all()
+        )
+        assert len(sources) == 2
+        source_ids = [s.id for s in sources]
+        items = (
+            check_s.query(EvidenceItem)
+            .filter(EvidenceItem.evidence_source_id.in_(source_ids))
+            .all()
+        )
+        assert len(items) == 2
+        vrs = (
+            check_s.query(VerificationResult)
+            .filter(VerificationResult.evidence_source_id.in_(source_ids))
+            .all()
+        )
+        assert len(vrs) == 2
+        cs = (
+            check_s.query(CandidateSkill)
+            .filter(
+                CandidateSkill.user_id == user_id,
+                CandidateSkill.skill_id == skill_id,
+            )
+            .all()
+        )
+        assert len(cs) == 1
+        cse = (
+            check_s.query(CandidateSkillEvidence)
+            .filter(CandidateSkillEvidence.candidate_skill_id == cs[0].id)
+            .all()
+        )
+        assert len(cse) == 2

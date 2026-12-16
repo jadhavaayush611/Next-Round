@@ -11,6 +11,7 @@ from sqlalchemy import (
     Index,
     String,
     Text,
+    text,
 )
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -55,6 +56,14 @@ class EvidenceItem(Base):
         Index("ix_evidence_items_source_created", "evidence_source_id", "created_at"),
         Index("ix_evidence_items_source_observed", "evidence_source_id", "observed_at"),
         Index("ix_evidence_items_source_type", "evidence_source_id", "evidence_type"),
+        Index(
+            "uq_evidence_items_source_locator",
+            "evidence_source_id",
+            "source_locator",
+            unique=True,
+            postgresql_where=text("source_locator IS NOT NULL"),
+            sqlite_where=text("source_locator IS NOT NULL"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
