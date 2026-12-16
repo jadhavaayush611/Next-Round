@@ -21,6 +21,7 @@ from app.models.evaluation import (
     EvaluationRun,
     EvaluationRunStatus,
     ParticipationStatus,
+    ReviewAssignmentStatus,
     TaskEvaluation,
 )
 from app.models.evaluation_rubric import EvaluationMode, EvaluationRubric
@@ -1104,3 +1105,561 @@ def test_postgres_successful_fail_run_resets_evaluating_attempt(
         session.refresh(run)
         assert run.status == EvaluationRunStatus.FAILED
         assert run.error_message == "Unrecoverable error"
+
+
+@pytest.mark.postgres
+def test_postgres_manual_review_lease_fencing_and_status_sync(
+    postgres_session_factory: sessionmaker[Session],
+) -> None:
+    """
+    Verifies on PostgreSQL that:
+    - An active worker persists a manual-review TaskEvaluation shell and transitions
+      EvaluationRun -> AWAITING_MANUAL_REVIEW and AssessmentAttempt -> MANUAL_REVIEW_PENDING.
+    - A stale worker holding an invalidated lease_token is rejected without mutating state.
+    """
+    with postgres_session_factory() as session:
+        _, definition, task, attempt, _ = _create_test_context(session)
+        repo = EvaluationRunRepository(session)
+
+        run = EvaluationRun(
+            attempt_id=attempt.id,
+            assessment_definition_id=definition.id,
+            run_number=1,
+            status=EvaluationRunStatus.PENDING,
+            evaluator_name="standard_assessment_evaluator",
+            evaluator_version="v1.0.0",
+            schema_version=1,
+            rubric_snapshot_hash="hash_r_manual",
+            submission_snapshot_hash="hash_s_manual",
+            delivery_attempts=0,
+            max_delivery_attempts=3,
+        )
+        repo.create_run(run)
+        attempt.status = AttemptStatus.SUBMITTED
+        session.commit()
+
+        claimed_run, stale_token = repo.poll_and_claim_next_run(
+            worker_id="stale-worker", lease_duration_seconds=30
+        )
+        assert claimed_run is not None
+        assert stale_token is not None
+
+        # Simulate lease expiration and reclamation by a newer worker
+        claimed_run.lease_expires_at = datetime.now(UTC) - timedelta(seconds=5)
+        attempt.status = AttemptStatus.EVALUATING
+        session.commit()
+
+        reclaimed_run, fresh_token = repo.poll_and_claim_next_run(
+            worker_id="fresh-worker", lease_duration_seconds=60
+        )
+        assert reclaimed_run is not None
+        assert fresh_token is not None
+        assert fresh_token != stale_token
+        session.commit()
+
+        # Stale worker attempt to persist AWAITING_MANUAL_REVIEW must be rejected
+        stale_shell = TaskEvaluation(
+            evaluation_run_id=claimed_run.id,
+            attempt_id=attempt.id,
+            task_id=task.id,
+            assessment_definition_id=definition.id,
+            participation_status=ParticipationStatus.ATTEMPTED,
+            evaluation_mode=EvaluationMode.RUBRIC_MANUAL,
+            is_automated_complete=True,
+            is_manual_complete=False,
+            task_payload_snapshot={"prompt": "Manual task"},
+            rubric_criteria_snapshot=[{"criterion_id": "c1", "name": "C1"}],
+            rubric_metadata_snapshot={},
+            submission_payload_snapshot={"response_text": "stale"},
+            evaluator_version="v1.0.0",
+            schema_version=1,
+            assignment_status=ReviewAssignmentStatus.UNASSIGNED,
+        )
+        stale_ok = repo.persist_evaluation_results(
+            run_id=claimed_run.id,
+            lease_token=stale_token,
+            task_evaluations=[(stale_shell, [])],
+            final_status=EvaluationRunStatus.AWAITING_MANUAL_REVIEW,
+        )
+        assert stale_ok is False
+        session.commit()
+
+        # Fresh worker persists manual-review shell and routes to AWAITING_MANUAL_REVIEW
+        fresh_shell = TaskEvaluation(
+            evaluation_run_id=reclaimed_run.id,
+            attempt_id=attempt.id,
+            task_id=task.id,
+            assessment_definition_id=definition.id,
+            participation_status=ParticipationStatus.ATTEMPTED,
+            evaluation_mode=EvaluationMode.RUBRIC_MANUAL,
+            is_automated_complete=True,
+            is_manual_complete=False,
+            task_payload_snapshot={"prompt": "Manual task"},
+            rubric_criteria_snapshot=[{"criterion_id": "c1", "name": "C1"}],
+            rubric_metadata_snapshot={},
+            submission_payload_snapshot={"response_text": "fresh"},
+            evaluator_version="v1.0.0",
+            schema_version=1,
+            assignment_status=ReviewAssignmentStatus.UNASSIGNED,
+        )
+        fresh_ok = repo.persist_evaluation_results(
+            run_id=reclaimed_run.id,
+            lease_token=fresh_token,
+            task_evaluations=[(fresh_shell, [])],
+            final_status=EvaluationRunStatus.AWAITING_MANUAL_REVIEW,
+        )
+        assert fresh_ok is True
+        session.commit()
+
+        session.refresh(attempt)
+        assert attempt.status == AttemptStatus.MANUAL_REVIEW_PENDING
+
+        session.expire_all()
+        persisted_run = repo.get_latest_run_with_details(attempt.id)
+        assert persisted_run is not None
+        assert persisted_run.status == EvaluationRunStatus.AWAITING_MANUAL_REVIEW
+        assert persisted_run.lease_token is None
+        assert len(persisted_run.task_evaluations) == 1
+        assert persisted_run.task_evaluations[0].submission_payload_snapshot == {
+            "response_text": "fresh"
+        }
+        assert (
+            persisted_run.task_evaluations[0].assignment_status
+            == ReviewAssignmentStatus.UNASSIGNED
+        )
+
+
+@pytest.mark.postgres
+def test_postgres_concurrent_claims_and_draft_creation(
+    postgres_session_factory: sessionmaker[Session],
+) -> None:
+    """
+    Verifies on PostgreSQL under concurrent transactions that:
+    - Two reviewers racing to claim the same unassigned TaskEvaluation result in
+      one success and one ReviewConflictError.
+    - Two concurrent draft creations by the same reviewer on a claimed task result
+      in one success and one ReviewConflictError.
+    """
+    from app.schemas.review import CriterionReviewInput, ManualReviewDraftCreate
+    from app.services.review_service import ReviewConflictError, ReviewService
+
+    with postgres_session_factory() as setup_session:
+        candidate, definition, task, attempt, _ = _create_test_context(setup_session)
+        rev1 = User(
+            email=f"pg_rev1_{uuid.uuid4().hex[:8]}@nextround.in",
+            name="PG Reviewer 1",
+            hashed_password="pwd",
+            role="reviewer",
+            is_active=True,
+        )
+        rev2 = User(
+            email=f"pg_rev2_{uuid.uuid4().hex[:8]}@nextround.in",
+            name="PG Reviewer 2",
+            hashed_password="pwd",
+            role="reviewer",
+            is_active=True,
+        )
+        setup_session.add_all([rev1, rev2])
+        setup_session.flush()
+
+        run = EvaluationRun(
+            attempt_id=attempt.id,
+            assessment_definition_id=definition.id,
+            run_number=1,
+            status=EvaluationRunStatus.AWAITING_MANUAL_REVIEW,
+            evaluator_name="standard_assessment_evaluator",
+            evaluator_version="v1.0.0",
+            schema_version=1,
+            rubric_snapshot_hash="hash_r_pg",
+            submission_snapshot_hash="hash_s_pg",
+        )
+        setup_session.add(run)
+        setup_session.flush()
+
+        te = TaskEvaluation(
+            evaluation_run_id=run.id,
+            attempt_id=attempt.id,
+            task_id=task.id,
+            assessment_definition_id=definition.id,
+            participation_status=ParticipationStatus.ATTEMPTED,
+            evaluation_mode=EvaluationMode.RUBRIC_MANUAL,
+            is_automated_complete=True,
+            is_manual_complete=False,
+            task_payload_snapshot={"prompt": "Manual"},
+            rubric_criteria_snapshot=[{"criterion_id": "c1", "name": "C1"}],
+            rubric_metadata_snapshot={},
+            submission_payload_snapshot={"response_text": "Answer"},
+            evaluator_version="v1.0.0",
+            schema_version=1,
+            assignment_status=ReviewAssignmentStatus.UNASSIGNED,
+        )
+        setup_session.add(te)
+        attempt.status = AttemptStatus.MANUAL_REVIEW_PENDING
+        setup_session.commit()
+        te_id = te.id
+        rev1_id = rev1.id
+        rev2_id = rev2.id
+
+    # 1. Concurrent claims by two reviewers
+    claim_results: list[str] = []
+    barrier = threading.Barrier(2)
+
+    def _claim_worker(reviewer_id: uuid.UUID) -> None:
+        with postgres_session_factory() as s:
+            svc = ReviewService(s)
+            barrier.wait(timeout=5)
+            try:
+                svc.claim_task(te_id, reviewer_id)
+                claim_results.append("ok")
+            except ReviewConflictError:
+                claim_results.append("conflict")
+
+    t1 = threading.Thread(target=_claim_worker, args=(rev1_id,))
+    t2 = threading.Thread(target=_claim_worker, args=(rev2_id,))
+    t1.start()
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+    assert sorted(claim_results) == ["conflict", "ok"]
+
+    # Determine winning reviewer
+    with postgres_session_factory() as check_s:
+        claimed_te = check_s.get(TaskEvaluation, te_id)
+        assert claimed_te is not None
+        winner_id = claimed_te.assigned_reviewer_id
+        assert winner_id in (rev1_id, rev2_id)
+
+    # 2. Concurrent draft creation by the winning reviewer
+    draft_results: list[str] = []
+    draft_barrier = threading.Barrier(2)
+
+    def _draft_worker() -> None:
+        with postgres_session_factory() as s:
+            svc = ReviewService(s)
+            draft_barrier.wait(timeout=5)
+            try:
+                svc.create_draft(
+                    te_id,
+                    winner_id,
+                    ManualReviewDraftCreate(
+                        criterion_reviews=[
+                            CriterionReviewInput(
+                                criterion_id="c1",
+                                determination=CriterionDetermination.MET,
+                            )
+                        ]
+                    ),
+                )
+                draft_results.append("created")
+            except ReviewConflictError:
+                draft_results.append("conflict")
+
+    d1 = threading.Thread(target=_draft_worker)
+    d2 = threading.Thread(target=_draft_worker)
+    d1.start()
+    d2.start()
+    d1.join(timeout=10)
+    d2.join(timeout=10)
+    assert sorted(draft_results) == ["conflict", "created"]
+
+
+@pytest.mark.postgres
+def test_postgres_concurrent_duplicate_submission_idempotent(
+    postgres_session_factory: sessionmaker[Session],
+) -> None:
+    """
+    Verifies on PostgreSQL that two concurrent submissions of the same DRAFT
+    review serialize cleanly and both return success idempotently with a single
+    SUBMITTED revision and COMPLETED run.
+    """
+    from app.models.evaluation import (
+        ManualCriterionReview,
+        ManualReview,
+        ManualReviewStatus,
+    )
+    from app.services.review_service import ReviewService
+
+    with postgres_session_factory() as setup_s:
+        _, definition, task, attempt, _ = _create_test_context(setup_s)
+        rev = User(
+            email=f"pg_sub_dup_{uuid.uuid4().hex[:8]}@nextround.in",
+            name="PG Sub Reviewer",
+            hashed_password="pwd",
+            role="reviewer",
+            is_active=True,
+        )
+        setup_s.add(rev)
+        setup_s.flush()
+
+        run = EvaluationRun(
+            attempt_id=attempt.id,
+            assessment_definition_id=definition.id,
+            run_number=1,
+            status=EvaluationRunStatus.AWAITING_MANUAL_REVIEW,
+            evaluator_name="standard_assessment_evaluator",
+            evaluator_version="v1.0.0",
+            schema_version=1,
+            rubric_snapshot_hash="hash_r_sub_dup",
+            submission_snapshot_hash="hash_s_sub_dup",
+        )
+        setup_s.add(run)
+        setup_s.flush()
+
+        te = TaskEvaluation(
+            evaluation_run_id=run.id,
+            attempt_id=attempt.id,
+            task_id=task.id,
+            assessment_definition_id=definition.id,
+            participation_status=ParticipationStatus.ATTEMPTED,
+            evaluation_mode=EvaluationMode.RUBRIC_MANUAL,
+            is_automated_complete=True,
+            is_manual_complete=False,
+            task_payload_snapshot={"prompt": "Manual"},
+            rubric_criteria_snapshot=[{"criterion_id": "c1", "name": "C1"}],
+            rubric_metadata_snapshot={},
+            submission_payload_snapshot={"response_text": "Answer"},
+            evaluator_version="v1.0.0",
+            schema_version=1,
+            assignment_status=ReviewAssignmentStatus.IN_REVIEW,
+            assigned_reviewer_id=rev.id,
+        )
+        setup_s.add(te)
+        setup_s.flush()
+
+        draft = ManualReview(
+            task_evaluation_id=te.id,
+            reviewer_id=rev.id,
+            revision=1,
+            status=ManualReviewStatus.DRAFT,
+            candidate_feedback="Good",
+        )
+        setup_s.add(draft)
+        setup_s.flush()
+        setup_s.add(
+            ManualCriterionReview(
+                manual_review_id=draft.id,
+                criterion_id="c1",
+                determination=CriterionDetermination.MET,
+                reviewer_comments="Looks good",
+            )
+        )
+        attempt.status = AttemptStatus.MANUAL_REVIEW_PENDING
+        setup_s.commit()
+        draft_id = draft.id
+        rev_id = rev.id
+        run_id = run.id
+        attempt_id = attempt.id
+
+    statuses: list[EvaluationRunStatus] = []
+    submitted_ats: list[datetime] = []
+    barrier = threading.Barrier(2)
+
+    def _submit_worker() -> None:
+        with postgres_session_factory() as s:
+            svc = ReviewService(s)
+            barrier.wait(timeout=5)
+            res = svc.submit_review(draft_id, rev_id)
+            statuses.append(res.evaluation_run_status)
+            submitted_ats.append(res.submitted_at)
+
+    t1 = threading.Thread(target=_submit_worker)
+    t2 = threading.Thread(target=_submit_worker)
+    t1.start()
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+
+    assert statuses == [EvaluationRunStatus.COMPLETED, EvaluationRunStatus.COMPLETED]
+    assert submitted_ats[0] == submitted_ats[1]
+
+    with postgres_session_factory() as check_s:
+        final_run = check_s.get(EvaluationRun, run_id)
+        final_attempt = check_s.get(AssessmentAttempt, attempt_id)
+        assert (
+            final_run is not None and final_run.status == EvaluationRunStatus.COMPLETED
+        )
+        assert (
+            final_attempt is not None
+            and final_attempt.status == AttemptStatus.EVALUATED
+        )
+
+
+@pytest.mark.postgres
+def test_postgres_concurrent_final_two_tasks_completion(
+    postgres_session_factory: sessionmaker[Session],
+) -> None:
+    """
+    Verifies on PostgreSQL that when two reviewers concurrently submit the final
+    two pending manual tasks in one EvaluationRun, the EvaluationRun lock serializes
+    them with no premature completion and exactly one COMPLETED/EVALUATED transition.
+    """
+    from app.models.evaluation import (
+        ManualCriterionReview,
+        ManualReview,
+        ManualReviewStatus,
+    )
+    from app.services.review_service import ReviewService
+
+    with postgres_session_factory() as setup_s:
+        _, definition, task1, attempt, _ = _create_test_context(setup_s)
+        task2 = AssessmentTask(
+            assessment_definition_id=definition.id,
+            identifier="pg-task-2",
+            order_index=1,
+            task_type=TaskType.FREE_RESPONSE,
+            title="PG Task 2",
+            prompt="Prompt 2",
+            payload={},
+            task_metadata={},
+        )
+        setup_s.add(task2)
+        setup_s.flush()
+        setup_s.add(
+            TaskSubmission(
+                attempt_id=attempt.id,
+                task_id=task2.id,
+                assessment_definition_id=definition.id,
+                revision=1,
+                status=TaskSubmissionStatus.IN_PROGRESS,
+                submission_payload={"response_text": "Ans 2"},
+            )
+        )
+
+        rev1 = User(
+            email=f"pg_t1_{uuid.uuid4().hex[:8]}@nextround.in",
+            name="PG Rev 1",
+            hashed_password="pwd",
+            role="reviewer",
+            is_active=True,
+        )
+        rev2 = User(
+            email=f"pg_t2_{uuid.uuid4().hex[:8]}@nextround.in",
+            name="PG Rev 2",
+            hashed_password="pwd",
+            role="reviewer",
+            is_active=True,
+        )
+        setup_s.add_all([rev1, rev2])
+        setup_s.flush()
+
+        run = EvaluationRun(
+            attempt_id=attempt.id,
+            assessment_definition_id=definition.id,
+            run_number=1,
+            status=EvaluationRunStatus.AWAITING_MANUAL_REVIEW,
+            evaluator_name="standard_assessment_evaluator",
+            evaluator_version="v1.0.0",
+            schema_version=1,
+            rubric_snapshot_hash="hash_r_2t",
+            submission_snapshot_hash="hash_s_2t",
+        )
+        setup_s.add(run)
+        setup_s.flush()
+
+        te1 = TaskEvaluation(
+            evaluation_run_id=run.id,
+            attempt_id=attempt.id,
+            task_id=task1.id,
+            assessment_definition_id=definition.id,
+            participation_status=ParticipationStatus.ATTEMPTED,
+            evaluation_mode=EvaluationMode.RUBRIC_MANUAL,
+            is_automated_complete=True,
+            is_manual_complete=False,
+            task_payload_snapshot={"prompt": "P1"},
+            rubric_criteria_snapshot=[{"criterion_id": "c1", "name": "C1"}],
+            rubric_metadata_snapshot={},
+            submission_payload_snapshot={"response_text": "Ans 1"},
+            evaluator_version="v1.0.0",
+            schema_version=1,
+            assignment_status=ReviewAssignmentStatus.IN_REVIEW,
+            assigned_reviewer_id=rev1.id,
+        )
+        te2 = TaskEvaluation(
+            evaluation_run_id=run.id,
+            attempt_id=attempt.id,
+            task_id=task2.id,
+            assessment_definition_id=definition.id,
+            participation_status=ParticipationStatus.ATTEMPTED,
+            evaluation_mode=EvaluationMode.RUBRIC_MANUAL,
+            is_automated_complete=True,
+            is_manual_complete=False,
+            task_payload_snapshot={"prompt": "P2"},
+            rubric_criteria_snapshot=[{"criterion_id": "c2", "name": "C2"}],
+            rubric_metadata_snapshot={},
+            submission_payload_snapshot={"response_text": "Ans 2"},
+            evaluator_version="v1.0.0",
+            schema_version=1,
+            assignment_status=ReviewAssignmentStatus.IN_REVIEW,
+            assigned_reviewer_id=rev2.id,
+        )
+        setup_s.add_all([te1, te2])
+        setup_s.flush()
+
+        d1 = ManualReview(
+            task_evaluation_id=te1.id,
+            reviewer_id=rev1.id,
+            revision=1,
+            status=ManualReviewStatus.DRAFT,
+        )
+        d2 = ManualReview(
+            task_evaluation_id=te2.id,
+            reviewer_id=rev2.id,
+            revision=1,
+            status=ManualReviewStatus.DRAFT,
+        )
+        setup_s.add_all([d1, d2])
+        setup_s.flush()
+        setup_s.add_all(
+            [
+                ManualCriterionReview(
+                    manual_review_id=d1.id,
+                    criterion_id="c1",
+                    determination=CriterionDetermination.MET,
+                    reviewer_comments="ok",
+                ),
+                ManualCriterionReview(
+                    manual_review_id=d2.id,
+                    criterion_id="c2",
+                    determination=CriterionDetermination.MET,
+                    reviewer_comments="ok",
+                ),
+            ]
+        )
+        attempt.status = AttemptStatus.MANUAL_REVIEW_PENDING
+        setup_s.commit()
+        d1_id, r1_id = d1.id, rev1.id
+        d2_id, r2_id = d2.id, rev2.id
+        run_id, attempt_id = run.id, attempt.id
+
+    run_statuses: list[EvaluationRunStatus] = []
+    barrier = threading.Barrier(2)
+
+    def _sub_task(draft_id: uuid.UUID, reviewer_id: uuid.UUID) -> None:
+        with postgres_session_factory() as s:
+            svc = ReviewService(s)
+            barrier.wait(timeout=5)
+            res = svc.submit_review(draft_id, reviewer_id)
+            run_statuses.append(res.evaluation_run_status)
+
+    w1 = threading.Thread(target=_sub_task, args=(d1_id, r1_id))
+    w2 = threading.Thread(target=_sub_task, args=(d2_id, r2_id))
+    w1.start()
+    w2.start()
+    w1.join(timeout=10)
+    w2.join(timeout=10)
+
+    assert sorted(s.value for s in run_statuses) == [
+        "AWAITING_MANUAL_REVIEW",
+        "COMPLETED",
+    ]
+
+    with postgres_session_factory() as check_s:
+        final_run = check_s.get(EvaluationRun, run_id)
+        final_attempt = check_s.get(AssessmentAttempt, attempt_id)
+        assert (
+            final_run is not None and final_run.status == EvaluationRunStatus.COMPLETED
+        )
+        assert (
+            final_attempt is not None
+            and final_attempt.status == AttemptStatus.EVALUATED
+        )

@@ -1300,8 +1300,10 @@ def test_stale_retry_run_cannot_reset_attempt(db: Session) -> None:
 # ==============================================================================
 
 
-def test_standard_evaluator_rejects_manual_rubric_mode(db: Session) -> None:
-    """StandardAssessmentEvaluator raises EvaluatorFatalError if an MCQ task has MANUAL rubric mode."""
+def test_standard_evaluator_routes_manual_rubric_mode_to_manual_review(
+    db: Session,
+) -> None:
+    """StandardAssessmentEvaluator routes RUBRIC_MANUAL tasks to AWAITING_MANUAL_REVIEW."""
     user = _create_user(db)
     definition, task, rubric = _create_mcq_definition_and_task(
         db, rubric_mode=EvaluationMode.RUBRIC_MANUAL
@@ -1334,12 +1336,20 @@ def test_standard_evaluator_rejects_manual_rubric_mode(db: Session) -> None:
         worker_id="test_worker",
     )
 
-    with pytest.raises(EvaluatorFatalError, match="uses rubric mode 'RUBRIC_MANUAL'"):
-        evaluator.evaluate(context)
+    result = evaluator.evaluate(context)
+    assert result.final_status == EvaluationRunStatus.AWAITING_MANUAL_REVIEW
+    assert len(result.task_evaluations) == 1
+    task_eval, crit_evals = result.task_evaluations[0]  # type: ignore[misc]
+    assert task_eval.evaluation_mode == EvaluationMode.RUBRIC_MANUAL
+    assert task_eval.is_automated_complete is True
+    assert task_eval.is_manual_complete is False
+    assert crit_evals == []
 
 
-def test_standard_evaluator_rejects_semi_automated_rubric_mode(db: Session) -> None:
-    """StandardAssessmentEvaluator raises EvaluatorFatalError if an MCQ task has SEMI_AUTOMATED rubric mode."""
+def test_standard_evaluator_routes_semi_automated_rubric_mode_to_manual_review(
+    db: Session,
+) -> None:
+    """StandardAssessmentEvaluator routes RUBRIC_SEMI_AUTOMATED tasks to AWAITING_MANUAL_REVIEW."""
     user = _create_user(db)
     definition, task, rubric = _create_mcq_definition_and_task(
         db, rubric_mode=EvaluationMode.RUBRIC_SEMI_AUTOMATED
@@ -1372,10 +1382,14 @@ def test_standard_evaluator_rejects_semi_automated_rubric_mode(db: Session) -> N
         worker_id="test_worker",
     )
 
-    with pytest.raises(
-        EvaluatorFatalError, match="uses rubric mode 'RUBRIC_SEMI_AUTOMATED'"
-    ):
-        evaluator.evaluate(context)
+    result = evaluator.evaluate(context)
+    assert result.final_status == EvaluationRunStatus.AWAITING_MANUAL_REVIEW
+    assert len(result.task_evaluations) == 1
+    task_eval, crit_evals = result.task_evaluations[0]  # type: ignore[misc]
+    assert task_eval.evaluation_mode == EvaluationMode.RUBRIC_SEMI_AUTOMATED
+    assert task_eval.is_automated_complete is True
+    assert task_eval.is_manual_complete is False
+    assert crit_evals == []
 
 
 def test_load_snapshots_fails_on_definition_id_mismatch(db: Session) -> None:

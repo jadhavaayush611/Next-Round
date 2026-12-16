@@ -3,8 +3,8 @@ from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import case, cast, func, select, update
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy import case, cast, delete, func, select, update
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.models.assessment_attempt import AssessmentAttempt, AttemptStatus
 from app.models.evaluation import (
@@ -17,6 +17,7 @@ from app.models.evaluation import (
     ReviewAssignmentStatus,
     TaskEvaluation,
 )
+from app.models.evaluation_rubric import EvaluationMode
 from app.repositories.base import BaseRepository
 
 
@@ -624,9 +625,11 @@ class TaskEvaluationRepository(BaseRepository[TaskEvaluation]):
             )
         return super().update(db_obj, obj_in)
 
-    def _apply_for_update(self, stmt: Any) -> Any:
+    def _apply_for_update(self, stmt: Any, of: Any = None) -> Any:
         bind = self.db.get_bind()
         if bind and bind.dialect.name == "postgresql":
+            if of is not None:
+                return stmt.with_for_update(of=of)
             return stmt.with_for_update()
         return stmt
 
@@ -729,6 +732,329 @@ class TaskEvaluationRepository(BaseRepository[TaskEvaluation]):
         self.db.flush()
         return bool(getattr(result, "rowcount", 0) > 0)
 
+    @staticmethod
+    def _latest_run_subquery() -> Any:
+        """Returns a subquery selecting the highest run_number per attempt_id."""
+        return (
+            select(
+                EvaluationRun.attempt_id.label("attempt_id"),
+                func.max(EvaluationRun.run_number).label("max_run_number"),
+            )
+            .group_by(EvaluationRun.attempt_id)
+            .subquery()
+        )
+
+    def list_review_queue(
+        self,
+        *,
+        reviewer_id: uuid.UUID,
+        assignment_status: ReviewAssignmentStatus | None = None,
+        assessment_definition_id: uuid.UUID | None = None,
+        mine_only: bool = False,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[Sequence[TaskEvaluation], int]:
+        """
+        Lists pending manual/semi-automated TaskEvaluations from the latest
+        EvaluationRun per attempt where the run is AWAITING_MANUAL_REVIEW and
+        is_manual_complete is False.
+        """
+        latest_run_subq = self._latest_run_subquery()
+        conditions: list[Any] = [
+            EvaluationRun.status == EvaluationRunStatus.AWAITING_MANUAL_REVIEW,
+            self.model.evaluation_mode.in_(
+                [EvaluationMode.RUBRIC_MANUAL, EvaluationMode.RUBRIC_SEMI_AUTOMATED]
+            ),
+            self.model.is_manual_complete.is_(False),
+        ]
+        if assignment_status is not None:
+            conditions.append(self.model.assignment_status == assignment_status)
+        if assessment_definition_id is not None:
+            conditions.append(
+                self.model.assessment_definition_id == assessment_definition_id
+            )
+        if mine_only:
+            conditions.append(self.model.assigned_reviewer_id == reviewer_id)
+
+        count_stmt = (
+            select(func.count(self.model.id))
+            .join(
+                EvaluationRun,
+                self.model.evaluation_run_id == EvaluationRun.id,
+            )
+            .join(
+                latest_run_subq,
+                (EvaluationRun.attempt_id == latest_run_subq.c.attempt_id)
+                & (EvaluationRun.run_number == latest_run_subq.c.max_run_number),
+            )
+            .where(*conditions)
+        )
+        total = int(self.db.execute(count_stmt).scalar_one() or 0)
+
+        items_stmt = (
+            select(self.model)
+            .join(
+                EvaluationRun,
+                self.model.evaluation_run_id == EvaluationRun.id,
+            )
+            .join(
+                latest_run_subq,
+                (EvaluationRun.attempt_id == latest_run_subq.c.attempt_id)
+                & (EvaluationRun.run_number == latest_run_subq.c.max_run_number),
+            )
+            .options(
+                joinedload(self.model.evaluation_run)
+                .joinedload(EvaluationRun.attempt)
+                .joinedload(AssessmentAttempt.assessment_definition),
+                joinedload(self.model.task),
+                selectinload(self.model.manual_reviews),
+            )
+            .where(*conditions)
+            .order_by(
+                EvaluationRun.created_at.asc(),
+                self.model.created_at.asc(),
+                self.model.id.asc(),
+            )
+            .offset(offset)
+            .limit(limit)
+        )
+        items = self.db.execute(items_stmt).scalars().unique().all()
+        return items, total
+
+    def get_review_workspace_task(
+        self, task_evaluation_id: uuid.UUID
+    ) -> TaskEvaluation | None:
+        """
+        Fetches a TaskEvaluation for the reviewer workspace only if it belongs to
+        the latest EvaluationRun for its attempt, that run is AWAITING_MANUAL_REVIEW,
+        evaluation_mode is manual or semi-automated, and is_manual_complete is False.
+        """
+        latest_run_subq = self._latest_run_subquery()
+        stmt = (
+            select(self.model)
+            .join(
+                EvaluationRun,
+                self.model.evaluation_run_id == EvaluationRun.id,
+            )
+            .join(
+                latest_run_subq,
+                (EvaluationRun.attempt_id == latest_run_subq.c.attempt_id)
+                & (EvaluationRun.run_number == latest_run_subq.c.max_run_number),
+            )
+            .options(
+                joinedload(self.model.evaluation_run)
+                .joinedload(EvaluationRun.attempt)
+                .joinedload(AssessmentAttempt.assessment_definition),
+                joinedload(self.model.task),
+                selectinload(self.model.criterion_evaluations),
+                selectinload(self.model.manual_reviews).selectinload(
+                    ManualReview.criterion_reviews
+                ),
+            )
+            .where(
+                self.model.id == task_evaluation_id,
+                EvaluationRun.status == EvaluationRunStatus.AWAITING_MANUAL_REVIEW,
+                self.model.evaluation_mode.in_(
+                    [
+                        EvaluationMode.RUBRIC_MANUAL,
+                        EvaluationMode.RUBRIC_SEMI_AUTOMATED,
+                    ]
+                ),
+                self.model.is_manual_complete.is_(False),
+            )
+        )
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def get_locked_eligible_task_for_review(
+        self, task_evaluation_id: uuid.UUID
+    ) -> tuple[TaskEvaluation, AssessmentAttempt] | None:
+        """
+        Locks EvaluationRun (latest run per attempt) first, then TaskEvaluation,
+        verifying AWAITING_MANUAL_REVIEW, manual/semi-automated mode, and
+        is_manual_complete=False. Returns (TaskEvaluation, AssessmentAttempt) or None.
+        """
+        latest_run_subq = self._latest_run_subquery()
+        run_stmt = (
+            select(EvaluationRun)
+            .join(
+                self.model,
+                self.model.evaluation_run_id == EvaluationRun.id,
+            )
+            .join(
+                latest_run_subq,
+                (EvaluationRun.attempt_id == latest_run_subq.c.attempt_id)
+                & (EvaluationRun.run_number == latest_run_subq.c.max_run_number),
+            )
+            .where(
+                self.model.id == task_evaluation_id,
+                EvaluationRun.status == EvaluationRunStatus.AWAITING_MANUAL_REVIEW,
+            )
+        )
+        # Lock only EvaluationRun so PostgreSQL does not attempt to lock the
+        # grouped latest-run subquery or lock TaskEvaluation out of order.
+        run_stmt = self._apply_for_update(run_stmt, of=EvaluationRun).execution_options(
+            populate_existing=True
+        )
+        locked_run = self.db.execute(run_stmt).scalar_one_or_none()
+        if locked_run is None:
+            return None
+
+        te_stmt = select(self.model).where(
+            self.model.id == task_evaluation_id,
+            self.model.evaluation_run_id == locked_run.id,
+            self.model.evaluation_mode.in_(
+                [EvaluationMode.RUBRIC_MANUAL, EvaluationMode.RUBRIC_SEMI_AUTOMATED]
+            ),
+            self.model.is_manual_complete.is_(False),
+        )
+        te_stmt = self._apply_for_update(te_stmt, of=self.model).execution_options(
+            populate_existing=True
+        )
+        locked_te = self.db.execute(te_stmt).scalar_one_or_none()
+        if locked_te is None:
+            return None
+
+        attempt = self.db.get(AssessmentAttempt, locked_run.attempt_id)
+        if attempt is None:
+            return None
+
+        return locked_te, attempt
+
+    def get_locked_task_for_submission(
+        self, task_evaluation_id: uuid.UUID
+    ) -> tuple[EvaluationRun, TaskEvaluation, AssessmentAttempt] | None:
+        """
+        Locks EvaluationRun (latest run per attempt) first, then TaskEvaluation,
+        for manual review submission or idempotent re-submission verification.
+        """
+        latest_run_subq = self._latest_run_subquery()
+        run_stmt = (
+            select(EvaluationRun)
+            .join(
+                self.model,
+                self.model.evaluation_run_id == EvaluationRun.id,
+            )
+            .join(
+                latest_run_subq,
+                (EvaluationRun.attempt_id == latest_run_subq.c.attempt_id)
+                & (EvaluationRun.run_number == latest_run_subq.c.max_run_number),
+            )
+            .where(self.model.id == task_evaluation_id)
+        )
+        # Lock only EvaluationRun so PostgreSQL does not attempt to lock the
+        # grouped latest-run subquery or lock TaskEvaluation out of order.
+        run_stmt = self._apply_for_update(run_stmt, of=EvaluationRun).execution_options(
+            populate_existing=True
+        )
+        locked_run = self.db.execute(run_stmt).scalar_one_or_none()
+        if locked_run is None:
+            return None
+
+        te_stmt = select(self.model).where(
+            self.model.id == task_evaluation_id,
+            self.model.evaluation_run_id == locked_run.id,
+            self.model.evaluation_mode.in_(
+                [EvaluationMode.RUBRIC_MANUAL, EvaluationMode.RUBRIC_SEMI_AUTOMATED]
+            ),
+        )
+        te_stmt = self._apply_for_update(te_stmt, of=self.model).execution_options(
+            populate_existing=True
+        )
+        locked_te = self.db.execute(te_stmt).scalar_one_or_none()
+        if locked_te is None:
+            return None
+
+        attempt = self.db.get(AssessmentAttempt, locked_run.attempt_id)
+        if attempt is None:
+            return None
+
+        return locked_run, locked_te, attempt
+
+    def are_all_run_tasks_complete(self, evaluation_run_id: uuid.UUID) -> bool:
+        """Returns True iff every TaskEvaluation in the run is both automated- and manual-complete."""
+        stmt = select(
+            self.model.is_automated_complete,
+            self.model.is_manual_complete,
+        ).where(self.model.evaluation_run_id == evaluation_run_id)
+        rows = self.db.execute(stmt).all()
+        return len(rows) > 0 and all(bool(auto and manual) for auto, manual in rows)
+
+    def conditional_finalize_task(
+        self, task_evaluation_id: uuid.UUID, now: datetime
+    ) -> bool:
+        """Conditionally finalizes a pending TaskEvaluation; returns True iff 1 row updated."""
+        stmt = (
+            update(self.model)
+            .where(
+                self.model.id == task_evaluation_id,
+                self.model.is_manual_complete.is_(False),
+            )
+            .values(
+                is_manual_complete=True,
+                assignment_status=ReviewAssignmentStatus.FINALIZED,
+                updated_at=now,
+            )
+        )
+        result = self.db.execute(stmt)
+        self.db.flush()
+        return bool(getattr(result, "rowcount", 0) == 1)
+
+    def conditional_complete_run_and_attempt(
+        self,
+        run_id: uuid.UUID,
+        attempt_id: uuid.UUID,
+        now: datetime,
+    ) -> bool:
+        """
+        Conditionally transitions EvaluationRun (AWAITING_MANUAL_REVIEW -> COMPLETED)
+        and AssessmentAttempt (MANUAL_REVIEW_PENDING -> EVALUATED, locked #5 in order).
+        Returns True iff both transitions updated exactly 1 row.
+        """
+        run_stmt = (
+            update(EvaluationRun)
+            .where(
+                EvaluationRun.id == run_id,
+                EvaluationRun.status == EvaluationRunStatus.AWAITING_MANUAL_REVIEW,
+            )
+            .values(
+                status=EvaluationRunStatus.COMPLETED,
+                completed_at=now,
+                updated_at=now,
+            )
+        )
+        run_res = self.db.execute(run_stmt)
+        if getattr(run_res, "rowcount", 0) != 1:
+            return False
+
+        # Lock AssessmentAttempt last (#5 in canonical lock order) before transitioning
+        attempt_lock_stmt = select(AssessmentAttempt).where(
+            AssessmentAttempt.id == attempt_id
+        )
+        attempt_lock_stmt = self._apply_for_update(
+            attempt_lock_stmt, of=AssessmentAttempt
+        )
+        locked_attempt = self.db.execute(attempt_lock_stmt).scalar_one_or_none()
+        if locked_attempt is None:
+            return False
+
+        attempt_stmt = (
+            update(AssessmentAttempt)
+            .where(
+                AssessmentAttempt.id == attempt_id,
+                AssessmentAttempt.status == AttemptStatus.MANUAL_REVIEW_PENDING,
+            )
+            .values(
+                status=AttemptStatus.EVALUATED,
+                updated_at=now,
+            )
+        )
+        attempt_res = self.db.execute(attempt_stmt)
+        if getattr(attempt_res, "rowcount", 0) != 1:
+            return False
+
+        self.db.flush()
+        return True
+
 
 class CriterionEvaluationRepository(BaseRepository[CriterionEvaluation]):
     """Repository for managing finalized CriterionEvaluation outcomes."""
@@ -784,14 +1110,64 @@ class ManualReviewRepository(BaseRepository[ManualReview]):
     def __init__(self, db: Session):
         super().__init__(ManualReview, db)
 
-    def get_by_id(self, review_id: uuid.UUID) -> ManualReview | None:
-        """Fetch manual review by ID."""
+    def get_by_id(
+        self, review_id: uuid.UUID, for_update: bool = False
+    ) -> ManualReview | None:
+        """Fetch manual review by ID with optional row locking."""
         stmt = (
             select(self.model)
             .options(selectinload(self.model.criterion_reviews))
             .where(self.model.id == review_id)
         )
+        if for_update:
+            bind = self.db.get_bind()
+            if bind and bind.dialect.name == "postgresql":
+                stmt = stmt.with_for_update(of=self.model)
+            stmt = stmt.execution_options(populate_existing=True)
         return self.db.execute(stmt).scalar_one_or_none()
+
+    def get_active_draft(
+        self, task_evaluation_id: uuid.UUID, reviewer_id: uuid.UUID
+    ) -> ManualReview | None:
+        """Fetch active DRAFT manual review for (task_evaluation_id, reviewer_id)."""
+        stmt = (
+            select(self.model)
+            .options(selectinload(self.model.criterion_reviews))
+            .where(
+                self.model.task_evaluation_id == task_evaluation_id,
+                self.model.reviewer_id == reviewer_id,
+                self.model.status == ManualReviewStatus.DRAFT,
+            )
+        )
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def replace_criterion_reviews(
+        self,
+        review: ManualReview,
+        criterion_reviews: list[ManualCriterionReview],
+    ) -> list[ManualCriterionReview]:
+        """
+        Atomically replaces all ManualCriterionReview rows for a DRAFT ManualReview.
+        Caller must hold the transaction and lock on parent ManualReview.
+        """
+        if review.status == ManualReviewStatus.SUBMITTED:
+            raise ValueError(
+                f"Cannot modify criterion reviews: ManualReview {review.id} is SUBMITTED."
+            )
+
+        self.db.execute(
+            delete(ManualCriterionReview).where(
+                ManualCriterionReview.manual_review_id == review.id
+            )
+        )
+        self.db.flush()
+
+        for item in criterion_reviews:
+            item.manual_review_id = review.id
+            self.db.add(item)
+        self.db.flush()
+        self.db.expire(review, ["criterion_reviews"])
+        return criterion_reviews
 
     def get_latest_submitted_review(
         self, task_evaluation_id: uuid.UUID

@@ -10,6 +10,7 @@ from app.api.endpoints import (
     candidate_targets,
     evidence_sources,
     resumes,
+    reviews,
     users,
 )
 
@@ -72,3 +73,6 @@ api_router.include_router(
 api_router.include_router(
     assessments.router, prefix="/assessments", tags=["assessments"]
 )
+
+# Manual Review Foundation
+api_router.include_router(reviews.router, prefix="/reviews", tags=["reviews"])

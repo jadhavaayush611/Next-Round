@@ -24,6 +24,10 @@ from app.workers.evaluator import (
     EvaluationResult,
     EvaluatorFatalError,
 )
+from app.workers.evaluators.manual import (
+    build_manual_task_evaluation,
+    evaluate_semi_automated_task,
+)
 from app.workers.evaluators.mcq import evaluate_mcq_task
 
 logger = logging.getLogger(__name__)
@@ -87,18 +91,11 @@ class StandardAssessmentEvaluator(BaseEvaluator):
         ] = []
 
         for task_snapshot in snapshots:
-            if task_snapshot.task_type == TaskType.MULTIPLE_CHOICE:
-                if task_snapshot.rubric_mode != EvaluationMode.AUTOMATED:
-                    raise EvaluatorFatalError(
-                        f"Task '{task_snapshot.task_identifier}' uses rubric mode "
-                        f"'{task_snapshot.rubric_mode.value}'. Only '{EvaluationMode.AUTOMATED.value}' "
-                        f"is supported for automated MCQ evaluation."
-                    )
-                task_eval, crit_evals = evaluate_mcq_task(
+            if task_snapshot.rubric_mode == EvaluationMode.RUBRIC_MANUAL:
+                task_eval, crit_evals = build_manual_task_evaluation(
                     evaluation_run_id=context.run_id,
                     attempt_id=context.attempt_id,
                     task_id=task_snapshot.task_id,
-                    task_identifier=task_snapshot.task_identifier,
                     assessment_definition_id=context.assessment_definition_id,
                     task_payload=task_snapshot.task_payload,
                     rubric_criteria=task_snapshot.rubric_criteria,
@@ -107,18 +104,62 @@ class StandardAssessmentEvaluator(BaseEvaluator):
                     participation_status=task_snapshot.participation_status,
                     evaluator_version=self.version,
                 )
-                task_evaluations.append((task_eval, crit_evals))
+            elif task_snapshot.rubric_mode == EvaluationMode.RUBRIC_SEMI_AUTOMATED:
+                task_eval, crit_evals = evaluate_semi_automated_task(
+                    evaluation_run_id=context.run_id,
+                    attempt_id=context.attempt_id,
+                    task_id=task_snapshot.task_id,
+                    task_identifier=task_snapshot.task_identifier,
+                    task_type=task_snapshot.task_type,
+                    assessment_definition_id=context.assessment_definition_id,
+                    task_payload=task_snapshot.task_payload,
+                    rubric_criteria=task_snapshot.rubric_criteria,
+                    rubric_metadata=task_snapshot.rubric_metadata,
+                    submission_payload=task_snapshot.submission_payload,
+                    participation_status=task_snapshot.participation_status,
+                    evaluator_version=self.version,
+                )
+            elif task_snapshot.rubric_mode == EvaluationMode.AUTOMATED:
+                if task_snapshot.task_type == TaskType.MULTIPLE_CHOICE:
+                    task_eval, crit_evals = evaluate_mcq_task(
+                        evaluation_run_id=context.run_id,
+                        attempt_id=context.attempt_id,
+                        task_id=task_snapshot.task_id,
+                        task_identifier=task_snapshot.task_identifier,
+                        assessment_definition_id=context.assessment_definition_id,
+                        task_payload=task_snapshot.task_payload,
+                        rubric_criteria=task_snapshot.rubric_criteria,
+                        rubric_metadata=task_snapshot.rubric_metadata,
+                        submission_payload=task_snapshot.submission_payload,
+                        participation_status=task_snapshot.participation_status,
+                        evaluator_version=self.version,
+                    )
+                else:
+                    # Unsupported automated task types fail explicitly; no placeholder results
+                    raise EvaluatorFatalError(
+                        f"Task '{task_snapshot.task_identifier}' has unsupported task type "
+                        f"'{task_snapshot.task_type.value}' for '{EvaluationMode.AUTOMATED.value}' evaluation."
+                    )
             else:
-                # Unsupported task types fail explicitly; no placeholder results
                 raise EvaluatorFatalError(
-                    f"Task '{task_snapshot.task_identifier}' has unsupported task type "
-                    f"'{task_snapshot.task_type.value}'. Milestone 4.4a supports MULTIPLE_CHOICE tasks only."
+                    f"Task '{task_snapshot.task_identifier}' has unsupported rubric mode "
+                    f"'{task_snapshot.rubric_mode}'."
                 )
 
-        # In Milestone 4.4a, all supported MCQ tasks are fully automated
+            task_evaluations.append((task_eval, crit_evals))
+
+        requires_manual_review = any(
+            not task_eval.is_manual_complete for task_eval, _ in task_evaluations
+        )
+        final_status = (
+            EvaluationRunStatus.AWAITING_MANUAL_REVIEW
+            if requires_manual_review
+            else EvaluationRunStatus.COMPLETED
+        )
+
         return EvaluationResult(
             task_evaluations=task_evaluations,
-            final_status=EvaluationRunStatus.COMPLETED,
+            final_status=final_status,
         )
 
     def _load_snapshots(
