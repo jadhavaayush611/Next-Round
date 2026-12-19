@@ -560,11 +560,16 @@ class AssessmentEvidenceProjectionService:
         expected_criterion_ids: list[str] = []
         seen_ids: set[str] = set()
         for item in rubric_criteria:
-            if not isinstance(item, dict) or not item.get("id"):
+            raw_cid = (
+                (item.get("criterion_id") or item.get("id"))
+                if isinstance(item, dict)
+                else None
+            )
+            if not raw_cid:
                 raise AssessmentProjectionError(
                     f"TaskEvaluation {task_eval.id} has malformed criterion entry in snapshot."
                 )
-            cid = str(item["id"])
+            cid = str(raw_cid)
             if cid in seen_ids:
                 raise AssessmentProjectionError(
                     f"TaskEvaluation {task_eval.id} has duplicate criterion_id '{cid}' in snapshot."

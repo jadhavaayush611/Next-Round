@@ -2005,3 +2005,553 @@ def test_postgres_concurrent_candidate_skill_creation_across_runs(
             .all()
         )
         assert len(cse) == 2
+
+
+@pytest.mark.postgres
+def test_postgres_concurrent_final_two_tasks_projects_exactly_once(
+    postgres_session_factory: sessionmaker[Session],
+) -> None:
+    """Concurrent final two manual submissions serialize on EvaluationRun and project evidence exactly once."""
+    from app.models.assessment_task import AssessmentTask, TaskType
+    from app.models.candidate_skill import CandidateSkill, CandidateSkillEvidence
+    from app.models.competency import Competency, CompetencyDimension
+    from app.models.evaluation import (
+        ManualCriterionReview,
+        ManualReview,
+        ManualReviewStatus,
+    )
+    from app.models.evidence_item import EvidenceItem
+    from app.models.evidence_source import EvidenceSource
+    from app.models.skill import Skill
+    from app.models.task_submission import TaskSubmission, TaskSubmissionStatus
+    from app.models.verification_result import VerificationResult
+    from app.services.assessment_evidence_projection_service import (
+        AssessmentEvidenceProjectionService,
+    )
+    from app.services.review_service import ReviewService
+
+    uid = uuid.uuid4().hex[:6]
+    with postgres_session_factory() as setup_s:
+        skill = Skill(canonical_name=f"PGSkill-{uid}", category="backend")
+        setup_s.add(skill)
+        setup_s.flush()
+        comp = Competency(
+            identifier=f"pg-comp-{uid}",
+            name=f"PGComp-{uid}",
+            description="Competency for PG concurrent finalization.",
+            dimension=CompetencyDimension.KNOWLEDGE,
+            skill_id=skill.id,
+        )
+        setup_s.add(comp)
+        setup_s.flush()
+
+        cand, definition, task1, attempt, _ = _create_test_context(setup_s)
+        task1.competency_id = comp.id
+        task2 = AssessmentTask(
+            assessment_definition_id=definition.id,
+            identifier="pg-fin-2",
+            order_index=1,
+            task_type=TaskType.FREE_RESPONSE,
+            title="PG Fin Task 2",
+            prompt="Prompt 2",
+            payload={},
+            task_metadata={},
+            competency_id=comp.id,
+        )
+        setup_s.add(task2)
+        setup_s.flush()
+        setup_s.add(
+            TaskSubmission(
+                attempt_id=attempt.id,
+                task_id=task2.id,
+                assessment_definition_id=definition.id,
+                revision=1,
+                status=TaskSubmissionStatus.IN_PROGRESS,
+                submission_payload={"response_text": "Ans 2"},
+            )
+        )
+
+        rev1 = User(
+            email=f"pg_frev1_{uid}@nextround.in",
+            name="PG Rev 1",
+            hashed_password="pwd",
+            role="reviewer",
+            is_active=True,
+        )
+        rev2 = User(
+            email=f"pg_frev2_{uid}@nextround.in",
+            name="PG Rev 2",
+            hashed_password="pwd",
+            role="reviewer",
+            is_active=True,
+        )
+        setup_s.add_all([rev1, rev2])
+        setup_s.flush()
+
+        run = EvaluationRun(
+            attempt_id=attempt.id,
+            assessment_definition_id=definition.id,
+            run_number=1,
+            status=EvaluationRunStatus.AWAITING_MANUAL_REVIEW,
+            evaluator_name="standard_assessment_evaluator",
+            evaluator_version="v1.0.0",
+            schema_version=1,
+            rubric_snapshot_hash=f"pg-fin-rh-{uid}",
+            submission_snapshot_hash=f"pg-fin-sh-{uid}",
+        )
+        setup_s.add(run)
+        setup_s.flush()
+
+        te1 = TaskEvaluation(
+            evaluation_run_id=run.id,
+            attempt_id=attempt.id,
+            task_id=task1.id,
+            assessment_definition_id=definition.id,
+            participation_status=ParticipationStatus.ATTEMPTED,
+            evaluation_mode=EvaluationMode.RUBRIC_MANUAL,
+            is_automated_complete=True,
+            is_manual_complete=False,
+            task_payload_snapshot={"prompt": "P1"},
+            rubric_criteria_snapshot=[{"id": "c1", "name": "C1", "description": "D"}],
+            rubric_metadata_snapshot={},
+            submission_payload_snapshot={"response_text": "Ans 1"},
+            evaluator_version="v1.0.0",
+            schema_version=1,
+            assignment_status=ReviewAssignmentStatus.IN_REVIEW,
+            assigned_reviewer_id=rev1.id,
+        )
+        te2 = TaskEvaluation(
+            evaluation_run_id=run.id,
+            attempt_id=attempt.id,
+            task_id=task2.id,
+            assessment_definition_id=definition.id,
+            participation_status=ParticipationStatus.ATTEMPTED,
+            evaluation_mode=EvaluationMode.RUBRIC_MANUAL,
+            is_automated_complete=True,
+            is_manual_complete=False,
+            task_payload_snapshot={"prompt": "P2"},
+            rubric_criteria_snapshot=[{"id": "c2", "name": "C2", "description": "D"}],
+            rubric_metadata_snapshot={},
+            submission_payload_snapshot={"response_text": "Ans 2"},
+            evaluator_version="v1.0.0",
+            schema_version=1,
+            assignment_status=ReviewAssignmentStatus.IN_REVIEW,
+            assigned_reviewer_id=rev2.id,
+        )
+        setup_s.add_all([te1, te2])
+        setup_s.flush()
+
+        d1 = ManualReview(
+            task_evaluation_id=te1.id,
+            reviewer_id=rev1.id,
+            revision=1,
+            status=ManualReviewStatus.DRAFT,
+        )
+        d2 = ManualReview(
+            task_evaluation_id=te2.id,
+            reviewer_id=rev2.id,
+            revision=1,
+            status=ManualReviewStatus.DRAFT,
+        )
+        setup_s.add_all([d1, d2])
+        setup_s.flush()
+        setup_s.add_all(
+            [
+                ManualCriterionReview(
+                    manual_review_id=d1.id,
+                    criterion_id="c1",
+                    determination=CriterionDetermination.MET,
+                    reviewer_comments="ok",
+                ),
+                ManualCriterionReview(
+                    manual_review_id=d2.id,
+                    criterion_id="c2",
+                    determination=CriterionDetermination.MET,
+                    reviewer_comments="ok",
+                ),
+            ]
+        )
+        attempt.status = AttemptStatus.MANUAL_REVIEW_PENDING
+        setup_s.commit()
+        d1_id, r1_id = d1.id, rev1.id
+        d2_id, r2_id = d2.id, rev2.id
+        run_id, attempt_id, user_id, skill_id = (
+            run.id,
+            attempt.id,
+            cand.id,
+            skill.id,
+        )
+
+    run_statuses: list[EvaluationRunStatus] = []
+    errors: list[Exception] = []
+    barrier = threading.Barrier(2)
+
+    def _sub_task(draft_id: uuid.UUID, reviewer_id: uuid.UUID) -> None:
+        try:
+            with postgres_session_factory() as s:
+                svc = ReviewService(s)
+                barrier.wait(timeout=5)
+                res = svc.submit_review(draft_id, reviewer_id)
+                run_statuses.append(res.evaluation_run_status)
+        except Exception as exc:
+            errors.append(exc)
+
+    w1 = threading.Thread(target=_sub_task, args=(d1_id, r1_id))
+    w2 = threading.Thread(target=_sub_task, args=(d2_id, r2_id))
+    w1.start()
+    w2.start()
+    w1.join(timeout=10)
+    w2.join(timeout=10)
+
+    assert not errors
+    assert sorted(s.value for s in run_statuses) == [
+        "AWAITING_MANUAL_REVIEW",
+        "COMPLETED",
+    ]
+
+    with postgres_session_factory() as check_s:
+        final_run = check_s.get(EvaluationRun, run_id)
+        final_attempt = check_s.get(AssessmentAttempt, attempt_id)
+        assert (
+            final_run is not None and final_run.status == EvaluationRunStatus.COMPLETED
+        )
+        assert (
+            final_attempt is not None
+            and final_attempt.status == AttemptStatus.EVALUATED
+        )
+
+        sources = (
+            check_s.query(EvidenceSource)
+            .filter(
+                EvidenceSource.source_uri
+                == f"nextround://assessments/attempts/{attempt_id}"
+            )
+            .all()
+        )
+        assert len(sources) == 1
+        assert (
+            check_s.query(EvidenceItem)
+            .filter(EvidenceItem.evidence_source_id == sources[0].id)
+            .count()
+            == 2
+        )
+        assert (
+            check_s.query(VerificationResult)
+            .filter(VerificationResult.evidence_source_id == sources[0].id)
+            .count()
+            == 2
+        )
+        cs = (
+            check_s.query(CandidateSkill)
+            .filter(
+                CandidateSkill.user_id == user_id, CandidateSkill.skill_id == skill_id
+            )
+            .one()
+        )
+        assert (
+            check_s.query(CandidateSkillEvidence)
+            .filter(CandidateSkillEvidence.candidate_skill_id == cs.id)
+            .count()
+            == 2
+        )
+
+        # Repeated projection after finalization must be a pure idempotent reuse
+        repeat_res = AssessmentEvidenceProjectionService(check_s).project_completed_run(
+            run_id
+        )
+        check_s.commit()
+        assert repeat_res.projected_task_count == 0
+        assert repeat_res.reused_task_count == 2
+
+
+@pytest.mark.postgres
+def test_postgres_concurrent_duplicate_submission_projects_exactly_once(
+    postgres_session_factory: sessionmaker[Session],
+) -> None:
+    """Concurrent duplicate manual review submissions project evidence exactly once."""
+    from app.models.competency import Competency, CompetencyDimension
+    from app.models.evaluation import (
+        ManualCriterionReview,
+        ManualReview,
+        ManualReviewStatus,
+    )
+    from app.models.evidence_item import EvidenceItem
+    from app.models.evidence_source import EvidenceSource
+    from app.models.skill import Skill
+    from app.models.verification_result import VerificationResult
+    from app.services.review_service import ReviewService
+
+    uid = uuid.uuid4().hex[:6]
+    with postgres_session_factory() as setup_s:
+        skill = Skill(canonical_name=f"PGDupSkill-{uid}", category="backend")
+        setup_s.add(skill)
+        setup_s.flush()
+        comp = Competency(
+            identifier=f"pg-dup-comp-{uid}",
+            name=f"PGDupComp-{uid}",
+            description="Competency for PG duplicate submission.",
+            dimension=CompetencyDimension.KNOWLEDGE,
+            skill_id=skill.id,
+        )
+        setup_s.add(comp)
+        setup_s.flush()
+
+        _, definition, task, attempt, _ = _create_test_context(setup_s)
+        task.competency_id = comp.id
+        rev = User(
+            email=f"pg_drev_{uid}@nextround.in",
+            name="PG Dup Rev",
+            hashed_password="pwd",
+            role="reviewer",
+            is_active=True,
+        )
+        setup_s.add(rev)
+        setup_s.flush()
+
+        run = EvaluationRun(
+            attempt_id=attempt.id,
+            assessment_definition_id=definition.id,
+            run_number=1,
+            status=EvaluationRunStatus.AWAITING_MANUAL_REVIEW,
+            evaluator_name="standard_assessment_evaluator",
+            evaluator_version="v1.0.0",
+            schema_version=1,
+            rubric_snapshot_hash=f"pg-dup-rh-{uid}",
+            submission_snapshot_hash=f"pg-dup-sh-{uid}",
+        )
+        setup_s.add(run)
+        setup_s.flush()
+
+        te = TaskEvaluation(
+            evaluation_run_id=run.id,
+            attempt_id=attempt.id,
+            task_id=task.id,
+            assessment_definition_id=definition.id,
+            participation_status=ParticipationStatus.ATTEMPTED,
+            evaluation_mode=EvaluationMode.RUBRIC_MANUAL,
+            is_automated_complete=True,
+            is_manual_complete=False,
+            task_payload_snapshot={"prompt": "P"},
+            rubric_criteria_snapshot=[{"id": "c1", "name": "C1", "description": "D"}],
+            rubric_metadata_snapshot={},
+            submission_payload_snapshot={"response_text": "Ans"},
+            evaluator_version="v1.0.0",
+            schema_version=1,
+            assignment_status=ReviewAssignmentStatus.IN_REVIEW,
+            assigned_reviewer_id=rev.id,
+        )
+        setup_s.add(te)
+        setup_s.flush()
+        draft = ManualReview(
+            task_evaluation_id=te.id,
+            reviewer_id=rev.id,
+            revision=1,
+            status=ManualReviewStatus.DRAFT,
+        )
+        setup_s.add(draft)
+        setup_s.flush()
+        setup_s.add(
+            ManualCriterionReview(
+                manual_review_id=draft.id,
+                criterion_id="c1",
+                determination=CriterionDetermination.MET,
+                reviewer_comments="ok",
+            )
+        )
+        attempt.status = AttemptStatus.MANUAL_REVIEW_PENDING
+        setup_s.commit()
+        draft_id, rev_id, attempt_id = draft.id, rev.id, attempt.id
+
+    statuses: list[EvaluationRunStatus] = []
+    errors: list[Exception] = []
+    barrier = threading.Barrier(2)
+
+    def _submit() -> None:
+        try:
+            with postgres_session_factory() as s:
+                svc = ReviewService(s)
+                barrier.wait(timeout=5)
+                res = svc.submit_review(draft_id, rev_id)
+                statuses.append(res.evaluation_run_status)
+        except Exception as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_submit)
+    t2 = threading.Thread(target=_submit)
+    t1.start()
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+
+    assert not errors
+    assert statuses == [EvaluationRunStatus.COMPLETED, EvaluationRunStatus.COMPLETED]
+
+    with postgres_session_factory() as check_s:
+        source = (
+            check_s.query(EvidenceSource)
+            .filter(
+                EvidenceSource.source_uri
+                == f"nextround://assessments/attempts/{attempt_id}"
+            )
+            .one()
+        )
+        assert (
+            check_s.query(EvidenceItem)
+            .filter(EvidenceItem.evidence_source_id == source.id)
+            .count()
+            == 1
+        )
+        assert (
+            check_s.query(VerificationResult)
+            .filter(VerificationResult.evidence_source_id == source.id)
+            .count()
+            == 1
+        )
+
+
+@pytest.mark.postgres
+def test_postgres_worker_lease_race_projects_exactly_once(
+    postgres_session_factory: sessionmaker[Session],
+) -> None:
+    """Stale worker lease write is rejected without projection; fresh worker lease completes and projects once."""
+    from app.models.competency import Competency, CompetencyDimension
+    from app.models.evidence_item import EvidenceItem
+    from app.models.evidence_source import EvidenceSource
+    from app.models.skill import Skill
+    from app.models.verification_result import VerificationResult
+    from app.workers.evaluator import ClaimedRunContext, EvaluationResult
+    from app.workers.worker import EvaluationWorker
+
+    uid = uuid.uuid4().hex[:6]
+    with postgres_session_factory() as setup_s:
+        skill = Skill(canonical_name=f"PGWkrSkill-{uid}", category="backend")
+        setup_s.add(skill)
+        setup_s.flush()
+        comp = Competency(
+            identifier=f"pg-wkr-comp-{uid}",
+            name=f"PGWkrComp-{uid}",
+            description="Competency for PG worker lease race.",
+            dimension=CompetencyDimension.KNOWLEDGE,
+            skill_id=skill.id,
+        )
+        setup_s.add(comp)
+        setup_s.flush()
+
+        _, definition, task, attempt, _ = _create_test_context(setup_s)
+        task.competency_id = comp.id
+        run = EvaluationRun(
+            attempt_id=attempt.id,
+            assessment_definition_id=definition.id,
+            run_number=1,
+            status=EvaluationRunStatus.PENDING,
+            evaluator_name="standard_assessment_evaluator",
+            evaluator_version="v1.0.0",
+            schema_version=1,
+            rubric_snapshot_hash=f"pg-rh-{uid}",
+            submission_snapshot_hash=f"pg-sh-{uid}",
+            delivery_attempts=0,
+            max_delivery_attempts=3,
+        )
+        setup_s.add(run)
+        setup_s.commit()
+        run_id, attempt_id, task_id, def_id = (
+            run.id,
+            attempt.id,
+            task.id,
+            definition.id,
+        )
+
+    with postgres_session_factory() as s1:
+        r1 = EvaluationRunRepository(s1)
+        claimed_1, token_1 = r1.claim_run_for_worker(
+            run_id, "worker-stale", lease_duration_seconds=1
+        )
+        assert claimed_1 is not None and token_1 is not None
+        claimed_1.lease_expires_at = datetime.now(UTC) - timedelta(seconds=5)
+        stale_ctx = ClaimedRunContext.from_run(claimed_1, token_1)
+        s1.commit()
+
+    with postgres_session_factory() as s2:
+        r2 = EvaluationRunRepository(s2)
+        claimed_2, token_2 = r2.claim_run_for_worker(
+            run_id, "worker-fresh", lease_duration_seconds=60
+        )
+        assert claimed_2 is not None and token_2 is not None
+        fresh_ctx = ClaimedRunContext.from_run(claimed_2, token_2)
+        s2.commit()
+
+    def _build_result() -> EvaluationResult:
+        te = TaskEvaluation(
+            evaluation_run_id=run_id,
+            attempt_id=attempt_id,
+            task_id=task_id,
+            assessment_definition_id=def_id,
+            participation_status=ParticipationStatus.ATTEMPTED,
+            evaluation_mode=EvaluationMode.AUTOMATED,
+            is_automated_complete=True,
+            is_manual_complete=True,
+            task_payload_snapshot={"prompt": "PG"},
+            rubric_criteria_snapshot=[{"id": "c1"}],
+            rubric_metadata_snapshot={},
+            submission_payload_snapshot={"answer": "A"},
+            evaluator_version="v1.0.0",
+        )
+        ce = CriterionEvaluation(
+            task_evaluation_id=uuid.uuid4(),
+            criterion_id="c1",
+            determination=CriterionDetermination.MET,
+            rationale="ok",
+            is_final=True,
+        )
+        return EvaluationResult(
+            task_evaluations=[(te, [ce])],
+            final_status=EvaluationRunStatus.COMPLETED,
+        )
+
+    worker = EvaluationWorker(session_factory=postgres_session_factory)
+
+    # Stale worker attempts persistence -> rejected, zero evidence
+    worker._persist_results(stale_ctx, _build_result())
+    with postgres_session_factory() as check_1:
+        assert (
+            check_1.query(EvidenceSource)
+            .filter(
+                EvidenceSource.source_uri
+                == f"nextround://assessments/attempts/{attempt_id}"
+            )
+            .count()
+            == 0
+        )
+
+    # Fresh worker persists -> COMPLETED + EVALUATED + 1x projection
+    worker._persist_results(fresh_ctx, _build_result())
+    with postgres_session_factory() as check_2:
+        final_run = check_2.get(EvaluationRun, run_id)
+        final_attempt = check_2.get(AssessmentAttempt, attempt_id)
+        assert (
+            final_run is not None and final_run.status == EvaluationRunStatus.COMPLETED
+        )
+        assert (
+            final_attempt is not None
+            and final_attempt.status == AttemptStatus.EVALUATED
+        )
+        source = (
+            check_2.query(EvidenceSource)
+            .filter(
+                EvidenceSource.source_uri
+                == f"nextround://assessments/attempts/{attempt_id}"
+            )
+            .one()
+        )
+        assert (
+            check_2.query(EvidenceItem)
+            .filter(EvidenceItem.evidence_source_id == source.id)
+            .count()
+            == 1
+        )
+        assert (
+            check_2.query(VerificationResult)
+            .filter(VerificationResult.evidence_source_id == source.id)
+            .count()
+            == 1
+        )

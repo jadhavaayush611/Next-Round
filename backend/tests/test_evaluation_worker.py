@@ -11,6 +11,8 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config.settings import settings
+from app.models.assessment_attempt import AssessmentAttempt
+from app.models.assessment_task import AssessmentTask
 from app.models.evaluation import (
     CriterionDetermination,
     CriterionEvaluation,
@@ -42,10 +44,15 @@ class MockSuccessEvaluator(BaseEvaluator):
     """Test evaluator that successfully yields structured evaluation outcomes."""
 
     def __init__(
-        self, name: str = "mock_success_evaluator", version: str = "v1.0.0"
+        self,
+        name: str = "mock_success_evaluator",
+        version: str = "v1.0.0",
+        task_id: uuid.UUID | None = None,
     ) -> None:
         self._name = name
         self._version = version
+        self.task_id = task_id
+        self.session_factory: Callable[[], Session] | None = None
         self.invocation_count = 0
 
     @property
@@ -56,17 +63,38 @@ class MockSuccessEvaluator(BaseEvaluator):
     def version(self) -> str:
         return self._version
 
+    def _resolve_task_id(self, definition_id: uuid.UUID) -> uuid.UUID:
+        if self.task_id is not None:
+            return self.task_id
+        if self.session_factory is not None:
+            s = self.session_factory()
+            try:
+                task = (
+                    s.query(AssessmentTask)
+                    .filter(AssessmentTask.assessment_definition_id == definition_id)
+                    .order_by(AssessmentTask.order_index.asc())
+                    .first()
+                )
+                if task is not None:
+                    return task.id
+            finally:
+                s.close()
+        return uuid.uuid4()
+
     def evaluate(self, context: ClaimedRunContext) -> EvaluationResult:
         self.invocation_count += 1
+        resolved_task_id = self._resolve_task_id(context.assessment_definition_id)
         task_eval = TaskEvaluation(
             evaluation_run_id=context.run_id,
             attempt_id=context.attempt_id,
-            task_id=uuid.uuid4(),
+            task_id=resolved_task_id,
             assessment_definition_id=context.assessment_definition_id,
             participation_status=ParticipationStatus.ATTEMPTED,
             evaluation_mode=EvaluationMode.AUTOMATED,
+            is_automated_complete=True,
+            is_manual_complete=True,
             task_payload_snapshot={"prompt": "Sample"},
-            rubric_criteria_snapshot=[{"criterion_id": "c1"}],
+            rubric_criteria_snapshot=[{"id": "c1"}],
             rubric_metadata_snapshot={},
             submission_payload_snapshot={"answer": "42"},
             evaluator_version=self._version,
@@ -517,6 +545,9 @@ def test_evaluation_worker_inflight_shutdown_completes_job_and_halts_polling(
     evaluated_event = threading.Event()
 
     class SlowEvaluator(BaseEvaluator):
+        def __init__(self) -> None:
+            self.session_factory: Callable[[], Session] | None = None
+
         @property
         def name(self) -> str:
             return "slow_evaluator"
@@ -529,7 +560,9 @@ def test_evaluation_worker_inflight_shutdown_completes_job_and_halts_polling(
             # Signal that evaluator is actively running, then pause briefly
             evaluated_event.set()
             time.sleep(0.3)
-            return MockSuccessEvaluator().evaluate(context)
+            delegate = MockSuccessEvaluator()
+            delegate.session_factory = self.session_factory
+            return delegate.evaluate(context)
 
     registry.register(SlowEvaluator())
     run1, _ = _create_pending_run(db, evaluator_name="slow_evaluator", run_number=1)
@@ -655,6 +688,9 @@ def test_no_persistence_while_heartbeat_is_active(db: Session) -> None:
     heartbeat_state_during_persist: list[bool] = []
 
     class SpyEvaluator(BaseEvaluator):
+        def __init__(self) -> None:
+            self.session_factory: Callable[[], Session] | None = None
+
         @property
         def name(self) -> str:
             return "spy_evaluator"
@@ -664,7 +700,9 @@ def test_no_persistence_while_heartbeat_is_active(db: Session) -> None:
             return "v1.0.0"
 
         def evaluate(self, context: ClaimedRunContext) -> EvaluationResult:
-            return MockSuccessEvaluator().evaluate(context)
+            delegate = MockSuccessEvaluator()
+            delegate.session_factory = self.session_factory
+            return delegate.evaluate(context)
 
     registry.register(SpyEvaluator())
     run, _ = _create_pending_run(db, evaluator_name="spy_evaluator")
@@ -873,3 +911,363 @@ def test_fastapi_lifespan_prevents_duplicate_worker(db: Session) -> None:
         if hasattr(app.state, "db_session_factory"):
             delattr(app.state, "db_session_factory")
         app.state.evaluation_worker = None
+
+
+# ==============================================================================
+# Phase 4.4.5c: Automated Evaluation Finalization + Evidence Projection
+# ==============================================================================
+
+
+def _create_linked_worker_run(
+    db: Session,
+    *,
+    evaluator_name: str = "linked_auto_evaluator",
+    max_delivery_attempts: int = 3,
+) -> tuple[EvaluationRun, AssessmentAttempt, AssessmentTask]:
+    from app.models.competency import Competency, CompetencyDimension
+    from app.models.skill import Skill
+
+    uid = uuid.uuid4().hex[:6]
+    skill = Skill(canonical_name=f"Skill {uid}", category="backend")
+    db.add(skill)
+    db.flush()
+
+    competency = Competency(
+        identifier=f"comp-{uid}",
+        name=f"Comp {uid}",
+        description="Competency for worker projection tests.",
+        dimension=CompetencyDimension.KNOWLEDGE,
+        skill_id=skill.id,
+    )
+    db.add(competency)
+    db.flush()
+
+    user, definition, task, attempt, _ = create_test_attempt_and_submission(db)
+    task.competency_id = competency.id
+    db.flush()
+
+    run = EvaluationRun(
+        attempt_id=attempt.id,
+        assessment_definition_id=definition.id,
+        run_number=1,
+        status=EvaluationRunStatus.PENDING,
+        evaluator_name=evaluator_name,
+        evaluator_version="v1.0.0",
+        schema_version=1,
+        rubric_snapshot_hash=f"rhash-{uid}",
+        submission_snapshot_hash=f"shash-{uid}",
+        delivery_attempts=0,
+        max_delivery_attempts=max_delivery_attempts,
+    )
+    db.add(run)
+    db.commit()
+    return run, attempt, task
+
+
+def test_worker_automated_completion_projects_assessment_evidence(db: Session) -> None:
+    """Automated COMPLETED run atomically projects EvidenceSource, EvidenceItem, VerificationResult, and CandidateSkill."""
+    from app.models.assessment_attempt import AttemptStatus
+    from app.models.candidate_skill import CandidateSkill, CandidateSkillEvidence
+    from app.models.evidence_item import EvidenceItem
+    from app.models.evidence_source import EvidenceSource
+    from app.models.verification_result import VerificationOutcome, VerificationResult
+
+    session_factory = _get_session_factory(db)
+    run, attempt, task = _create_linked_worker_run(db)
+
+    registry = EvaluatorRegistry()
+    registry.register(MockSuccessEvaluator("linked_auto_evaluator", task_id=task.id))
+
+    worker = EvaluationWorker(session_factory=session_factory, registry=registry)
+    assert worker.poll_and_process_once() is True
+
+    db.expire_all()
+    refreshed_run = EvaluationRunRepository(db).get_by_id(run.id)
+    assert refreshed_run is not None
+    assert refreshed_run.status == EvaluationRunStatus.COMPLETED
+    refreshed_attempt = db.get(type(attempt), attempt.id)
+    assert refreshed_attempt is not None
+    assert refreshed_attempt.status == AttemptStatus.EVALUATED
+
+    sources = (
+        db.query(EvidenceSource)
+        .filter(
+            EvidenceSource.source_uri
+            == f"nextround://assessments/attempts/{attempt.id}"
+        )
+        .all()
+    )
+    assert len(sources) == 1
+
+    items = (
+        db.query(EvidenceItem)
+        .filter(EvidenceItem.evidence_source_id == sources[0].id)
+        .all()
+    )
+    assert len(items) == 1
+    assert items[0].observed_data["outcome"] == VerificationOutcome.SUPPORTED.value
+
+    vrs = (
+        db.query(VerificationResult)
+        .filter(VerificationResult.evidence_source_id == sources[0].id)
+        .all()
+    )
+    assert len(vrs) == 1
+    assert vrs[0].outcome == VerificationOutcome.SUPPORTED
+
+    cand_skills = (
+        db.query(CandidateSkill).filter(CandidateSkill.user_id == attempt.user_id).all()
+    )
+    assert len(cand_skills) == 1
+    links = (
+        db.query(CandidateSkillEvidence)
+        .filter(CandidateSkillEvidence.candidate_skill_id == cand_skills[0].id)
+        .all()
+    )
+    assert len(links) == 1
+
+
+def test_worker_projection_failure_rolls_back_and_recovers_on_retry(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Projection failure rolls back EvaluationRun/Attempt/TaskEvaluation writes; lease-expiry retry succeeds without duplicates."""
+    from sqlalchemy import create_engine, event
+
+    from app.db.session import Base
+    from app.models.assessment_attempt import AttemptStatus
+    from app.models.evidence_item import EvidenceItem
+    from app.models.evidence_source import EvidenceSource
+    from app.models.verification_result import VerificationResult
+    from app.services.assessment_evidence_projection_service import (
+        AssessmentEvidenceProjectionService,
+        AssessmentProjectionError,
+    )
+
+    db_file = tmp_path / "worker_projection_rollback.db"
+    isolated_engine = create_engine(
+        f"sqlite:///{db_file}",
+        connect_args={"check_same_thread": False},
+    )
+
+    @event.listens_for(isolated_engine, "connect")
+    def _do_connect(dbapi_conn: Any, _: Any) -> None:
+        dbapi_conn.isolation_level = None
+
+    @event.listens_for(isolated_engine, "begin")
+    def _do_begin(conn: Any) -> None:
+        conn.exec_driver_sql("BEGIN")
+
+    Base.metadata.create_all(bind=isolated_engine)
+    session_factory = sessionmaker(
+        bind=isolated_engine, autocommit=False, autoflush=False
+    )
+
+    s_init = session_factory()
+    try:
+        run, attempt, task = _create_linked_worker_run(s_init)
+        attempt_id = attempt.id
+        run_id = run.id
+        task_id = task.id
+    finally:
+        s_init.close()
+
+    registry = EvaluatorRegistry()
+    registry.register(MockSuccessEvaluator("linked_auto_evaluator", task_id=task_id))
+
+    def _boom(
+        self: AssessmentEvidenceProjectionService, evaluation_run_id: uuid.UUID
+    ) -> Any:
+        raise AssessmentProjectionError("Simulated projection failure")
+
+    monkeypatch.setattr(
+        AssessmentEvidenceProjectionService,
+        "project_completed_run",
+        _boom,
+    )
+
+    worker = EvaluationWorker(session_factory=session_factory, registry=registry)
+    assert worker.poll_and_process_once() is True
+
+    # Rollback must leave run RUNNING (not COMPLETED), attempt EVALUATING (not EVALUATED), and zero child/evidence rows
+    s_check = session_factory()
+    try:
+        mid_run = s_check.get(EvaluationRun, run_id)
+        mid_attempt = s_check.get(type(attempt), attempt_id)
+        assert mid_run is not None
+        assert mid_run.status == EvaluationRunStatus.RUNNING
+        assert mid_attempt is not None
+        assert mid_attempt.status == AttemptStatus.EVALUATING
+        assert (
+            s_check.query(TaskEvaluation)
+            .filter(TaskEvaluation.evaluation_run_id == run_id)
+            .count()
+            == 0
+        )
+        assert (
+            s_check.query(EvidenceSource)
+            .filter(
+                EvidenceSource.source_uri
+                == f"nextround://assessments/attempts/{attempt_id}"
+            )
+            .count()
+            == 0
+        )
+        assert s_check.query(EvidenceItem).count() == 0
+        assert s_check.query(VerificationResult).count() == 0
+
+        # Expire lease to allow standard worker reclamation on retry
+        mid_run.lease_expires_at = datetime.now(UTC) - timedelta(seconds=5)
+        s_check.commit()
+    finally:
+        s_check.close()
+
+    # Restore projection and retry
+    monkeypatch.undo()
+    assert worker.poll_and_process_once() is True
+
+    s_final = session_factory()
+    try:
+        final_run = s_final.get(EvaluationRun, run_id)
+        final_attempt = s_final.get(type(attempt), attempt_id)
+        assert final_run is not None
+        assert final_run.status == EvaluationRunStatus.COMPLETED
+        assert final_run.delivery_attempts == 2
+        assert final_attempt is not None
+        assert final_attempt.status == AttemptStatus.EVALUATED
+        assert (
+            s_final.query(EvidenceSource)
+            .filter(
+                EvidenceSource.source_uri
+                == f"nextround://assessments/attempts/{attempt_id}"
+            )
+            .count()
+            == 1
+        )
+        assert s_final.query(EvidenceItem).count() == 1
+        assert s_final.query(VerificationResult).count() == 1
+    finally:
+        s_final.close()
+        isolated_engine.dispose()
+
+
+def test_worker_awaiting_manual_review_does_not_trigger_projection(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AWAITING_MANUAL_REVIEW runs must not invoke evidence projection."""
+    from app.models.assessment_attempt import AttemptStatus
+    from app.models.evidence_source import EvidenceSource
+    from app.services.assessment_evidence_projection_service import (
+        AssessmentEvidenceProjectionService,
+    )
+
+    class SemiManualEvaluator(BaseEvaluator):
+        @property
+        def name(self) -> str:
+            return "manual_pending_eval"
+
+        @property
+        def version(self) -> str:
+            return "v1.0.0"
+
+        def evaluate(self, context: ClaimedRunContext) -> EvaluationResult:
+            te = TaskEvaluation(
+                evaluation_run_id=context.run_id,
+                attempt_id=context.attempt_id,
+                task_id=task.id,
+                assessment_definition_id=context.assessment_definition_id,
+                participation_status=ParticipationStatus.ATTEMPTED,
+                evaluation_mode=EvaluationMode.RUBRIC_MANUAL,
+                is_automated_complete=True,
+                is_manual_complete=False,
+                task_payload_snapshot={"prompt": "Manual"},
+                rubric_criteria_snapshot=[{"id": "c1"}],
+                rubric_metadata_snapshot={},
+                submission_payload_snapshot={"response_text": "Answer"},
+                evaluator_version=self.version,
+            )
+            return EvaluationResult(
+                task_evaluations=[(te, [])],
+                final_status=EvaluationRunStatus.AWAITING_MANUAL_REVIEW,
+            )
+
+    session_factory = _get_session_factory(db)
+    run, attempt, task = _create_linked_worker_run(
+        db, evaluator_name="manual_pending_eval"
+    )
+
+    called = False
+
+    def _spy(
+        self: AssessmentEvidenceProjectionService, evaluation_run_id: uuid.UUID
+    ) -> Any:
+        nonlocal called
+        called = True
+        raise AssertionError(
+            "Projection should not be called for AWAITING_MANUAL_REVIEW"
+        )
+
+    monkeypatch.setattr(
+        AssessmentEvidenceProjectionService, "project_completed_run", _spy
+    )
+
+    registry = EvaluatorRegistry()
+    registry.register(SemiManualEvaluator())
+    worker = EvaluationWorker(session_factory=session_factory, registry=registry)
+    assert worker.poll_and_process_once() is True
+
+    assert called is False
+    db.expire_all()
+    refreshed_run = db.get(EvaluationRun, run.id)
+    refreshed_attempt = db.get(type(attempt), attempt.id)
+    assert refreshed_run is not None
+    assert refreshed_run.status == EvaluationRunStatus.AWAITING_MANUAL_REVIEW
+    assert refreshed_attempt is not None
+    assert refreshed_attempt.status == AttemptStatus.MANUAL_REVIEW_PENDING
+    assert db.query(EvidenceSource).count() == 0
+
+
+def test_worker_stale_lease_skips_projection(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stale lease rejection in _persist_results must skip evidence projection."""
+    from app.services.assessment_evidence_projection_service import (
+        AssessmentEvidenceProjectionService,
+    )
+
+    session_factory = _get_session_factory(db)
+    run, attempt, task = _create_linked_worker_run(db)
+    repo = EvaluationRunRepository(db)
+    claimed, token_1 = repo.claim_run_for_worker(
+        run.id, "worker-1", lease_duration_seconds=60
+    )
+    assert claimed is not None and token_1 is not None
+    claimed.lease_expires_at = datetime.now(UTC) - timedelta(seconds=5)
+    stale_ctx = ClaimedRunContext.from_run(claimed, token_1)
+    db.commit()
+
+    _, token_2 = repo.claim_run_for_worker(
+        run.id, "worker-2", lease_duration_seconds=60
+    )
+    assert token_2 is not None
+    db.commit()
+
+    called = False
+
+    def _spy(
+        self: AssessmentEvidenceProjectionService, evaluation_run_id: uuid.UUID
+    ) -> Any:
+        nonlocal called
+        called = True
+        raise AssertionError("Projection should not be called on stale lease rejection")
+
+    monkeypatch.setattr(
+        AssessmentEvidenceProjectionService, "project_completed_run", _spy
+    )
+
+    eval_result = MockSuccessEvaluator(
+        "linked_auto_evaluator", task_id=task.id
+    ).evaluate(stale_ctx)
+    worker = EvaluationWorker(session_factory=session_factory)
+    worker._persist_results(stale_ctx, eval_result)
+
+    assert called is False

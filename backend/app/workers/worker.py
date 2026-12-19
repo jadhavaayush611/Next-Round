@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.config.settings import settings
 from app.models.assessment_attempt import AssessmentAttempt, AttemptStatus
+from app.models.evaluation import EvaluationRunStatus
 from app.repositories.evaluation import EvaluationRunRepository
 from app.workers.evaluator import (
     ClaimedRunContext,
@@ -344,6 +345,14 @@ class EvaluationWorker:
                 task_evaluations=eval_result.task_evaluations,
                 final_status=eval_result.final_status,
             )
+            if success and eval_result.final_status == EvaluationRunStatus.COMPLETED:
+                from app.services.assessment_evidence_projection_service import (
+                    AssessmentEvidenceProjectionService,
+                )
+
+                AssessmentEvidenceProjectionService(session).project_completed_run(
+                    context.run_id
+                )
             session.commit()
             if not success:
                 logger.warning(

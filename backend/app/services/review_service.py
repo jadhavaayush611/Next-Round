@@ -40,6 +40,9 @@ from app.schemas.review import (
     ReviewQueueResponse,
     ReviewTaskWorkspaceResponse,
 )
+from app.services.assessment_evidence_projection_service import (
+    AssessmentEvidenceProjectionService,
+)
 from app.workers.evaluators.manual import extract_automated_criterion_ids
 
 
@@ -495,6 +498,7 @@ class ReviewService:
 
         now = datetime.now(UTC)
         run_completed = False
+        initial_run_status = locked_run.status
         with self.db.begin_nested():
             rev_res = self.db.execute(
                 update(ManualReview)
@@ -528,9 +532,20 @@ class ReviewService:
                 run_completed = True
 
         resulting_run_status = (
-            EvaluationRunStatus.COMPLETED if run_completed else locked_run.status
+            EvaluationRunStatus.COMPLETED if run_completed else initial_run_status
         )
-        self.db.commit()
+        try:
+            if run_completed:
+                # Core updates above do not synchronize the ORM identity map;
+                # expire cached entities so projection reads the flushed DB state.
+                self.db.expire_all()
+                AssessmentEvidenceProjectionService(self.db).project_completed_run(
+                    locked_run.id
+                )
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
 
         self.db.expire_all()
         final_review = self.manual_review_repo.get_by_id(locked_review.id)

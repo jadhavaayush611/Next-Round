@@ -788,3 +788,463 @@ def test_submit_rolls_back_completely_on_run_transition_failure(
         persisted_attempt is not None
         and persisted_attempt.status == AttemptStatus.MANUAL_REVIEW_PENDING
     )
+
+
+# ==============================================================================
+# Phase 4.4.5c: Manual & Semi-Automated Finalization + Evidence Projection
+# ==============================================================================
+
+
+def _attach_competency_to_task(db: Session, task_id: uuid.UUID) -> uuid.UUID:
+    from app.models.competency import Competency, CompetencyDimension
+    from app.models.skill import Skill
+
+    uid = uuid.uuid4().hex[:6]
+    skill = Skill(canonical_name=f"RevSkill {uid}", category="backend")
+    db.add(skill)
+    db.flush()
+
+    comp = Competency(
+        identifier=f"rev-comp-{uid}",
+        name=f"RevComp {uid}",
+        description="Competency for manual review projection tests.",
+        dimension=CompetencyDimension.KNOWLEDGE,
+        skill_id=skill.id,
+    )
+    db.add(comp)
+    db.flush()
+
+    task = db.get(AssessmentTask, task_id)
+    assert task is not None
+    task.competency_id = comp.id
+    db.flush()
+    return skill.id
+
+
+def test_submit_manual_only_final_task_projects_assessment_evidence(
+    client: TestClient, db: Session
+) -> None:
+    from app.models.candidate_skill import CandidateSkill, CandidateSkillEvidence
+    from app.models.evidence_item import EvidenceItem
+    from app.models.evidence_source import EvidenceSource
+    from app.models.verification_result import VerificationOutcome, VerificationResult
+
+    rev, rev_headers = _create_user(
+        db, email="rev_proj_1@nextround.in", role="reviewer"
+    )
+    cand, _ = _create_user(db, email="cand_proj_1@nextround.in", role="user")
+
+    attempt, run, [te] = _create_run_with_tasks(
+        db,
+        candidate=cand,
+        tasks_spec=[
+            {
+                "identifier": "manual-proj-task",
+                "evaluation_mode": EvaluationMode.RUBRIC_MANUAL,
+                "criteria": [{"id": "c1", "name": "Clarity", "description": "D"}],
+                "assignment_status": ReviewAssignmentStatus.IN_REVIEW,
+                "assigned_reviewer_id": rev.id,
+            }
+        ],
+    )
+    skill_id = _attach_competency_to_task(db, te.task_id)
+    db.commit()
+
+    draft_id = client.post(
+        f"/api/v1/reviews/tasks/{te.id}/drafts",
+        headers=rev_headers,
+        json={"criterion_reviews": [{"criterion_id": "c1", "determination": "MET"}]},
+    ).json()["id"]
+
+    res = client.post(f"/api/v1/reviews/drafts/{draft_id}/submit", headers=rev_headers)
+    assert res.status_code == status.HTTP_200_OK
+    assert res.json()["evaluation_run_status"] == "COMPLETED"
+
+    db.expire_all()
+    sources = (
+        db.query(EvidenceSource)
+        .filter(
+            EvidenceSource.source_uri
+            == f"nextround://assessments/attempts/{attempt.id}"
+        )
+        .all()
+    )
+    assert len(sources) == 1
+    items = (
+        db.query(EvidenceItem)
+        .filter(EvidenceItem.evidence_source_id == sources[0].id)
+        .all()
+    )
+    assert len(items) == 1
+    assert items[0].observed_data["outcome"] == VerificationOutcome.SUPPORTED.value
+    assert items[0].observed_data["criterion_determinations"] == [
+        {"criterion_id": "c1", "source": "MANUAL", "determination": "MET"}
+    ]
+
+    vrs = (
+        db.query(VerificationResult)
+        .filter(VerificationResult.evidence_source_id == sources[0].id)
+        .all()
+    )
+    assert len(vrs) == 1
+    assert vrs[0].outcome == VerificationOutcome.SUPPORTED
+
+    cs = (
+        db.query(CandidateSkill)
+        .filter(CandidateSkill.user_id == cand.id, CandidateSkill.skill_id == skill_id)
+        .first()
+    )
+    assert cs is not None
+    links = (
+        db.query(CandidateSkillEvidence)
+        .filter(CandidateSkillEvidence.candidate_skill_id == cs.id)
+        .all()
+    )
+    assert len(links) == 1
+
+
+def test_submit_semi_automated_projects_both_automated_and_manual_determinations(
+    client: TestClient, db: Session
+) -> None:
+    from app.models.evidence_item import EvidenceItem
+    from app.models.evidence_source import EvidenceSource
+    from app.models.verification_result import VerificationOutcome, VerificationResult
+
+    rev, rev_headers = _create_user(
+        db, email="rev_semi_proj@nextround.in", role="reviewer"
+    )
+    cand, _ = _create_user(db, email="cand_semi_proj@nextround.in", role="user")
+
+    attempt, run, [te] = _create_run_with_tasks(
+        db,
+        candidate=cand,
+        tasks_spec=[
+            {
+                "identifier": "semi-proj-task",
+                "evaluation_mode": EvaluationMode.RUBRIC_SEMI_AUTOMATED,
+                "criteria": [
+                    {"id": "c_auto", "name": "Auto", "description": "D"},
+                    {"id": "c_man", "name": "Manual", "description": "D"},
+                ],
+                "rubric_metadata": {"automated_criterion_ids": ["c_auto"]},
+                "assignment_status": ReviewAssignmentStatus.IN_REVIEW,
+                "assigned_reviewer_id": rev.id,
+            }
+        ],
+    )
+    _attach_competency_to_task(db, te.task_id)
+    db.add(
+        CriterionEvaluation(
+            task_evaluation_id=te.id,
+            criterion_id="c_auto",
+            determination=CriterionDetermination.MET,
+            rationale="Automated check passed.",
+            is_final=True,
+        )
+    )
+    db.commit()
+
+    draft_id = client.post(
+        f"/api/v1/reviews/tasks/{te.id}/drafts",
+        headers=rev_headers,
+        json={
+            "criterion_reviews": [{"criterion_id": "c_man", "determination": "NOT_MET"}]
+        },
+    ).json()["id"]
+
+    res = client.post(f"/api/v1/reviews/drafts/{draft_id}/submit", headers=rev_headers)
+    assert res.status_code == status.HTTP_200_OK
+    assert res.json()["evaluation_run_status"] == "COMPLETED"
+
+    db.expire_all()
+    source = (
+        db.query(EvidenceSource)
+        .filter(
+            EvidenceSource.source_uri
+            == f"nextround://assessments/attempts/{attempt.id}"
+        )
+        .one()
+    )
+    item = (
+        db.query(EvidenceItem)
+        .filter(EvidenceItem.evidence_source_id == source.id)
+        .one()
+    )
+    assert item.observed_data["criterion_determinations"] == [
+        {"criterion_id": "c_auto", "source": "AUTOMATED", "determination": "MET"},
+        {"criterion_id": "c_man", "source": "MANUAL", "determination": "NOT_MET"},
+    ]
+    assert item.observed_data["outcome"] == VerificationOutcome.INCONCLUSIVE.value
+    vr = (
+        db.query(VerificationResult)
+        .filter(VerificationResult.evidence_source_id == source.id)
+        .one()
+    )
+    assert vr.outcome == VerificationOutcome.INCONCLUSIVE
+
+
+def test_submit_multiple_manual_tasks_projects_only_on_final_task(
+    client: TestClient, db: Session
+) -> None:
+    from app.models.evidence_item import EvidenceItem
+    from app.models.evidence_source import EvidenceSource
+    from app.models.verification_result import VerificationResult
+
+    rev, rev_headers = _create_user(
+        db, email="rev_multi_proj@nextround.in", role="reviewer"
+    )
+    cand, _ = _create_user(db, email="cand_multi_proj@nextround.in", role="user")
+
+    attempt, run, [te1, te2] = _create_run_with_tasks(
+        db,
+        candidate=cand,
+        tasks_spec=[
+            {
+                "identifier": "multi-1",
+                "evaluation_mode": EvaluationMode.RUBRIC_MANUAL,
+                "criteria": [{"id": "c1", "name": "C1", "description": "D"}],
+                "assignment_status": ReviewAssignmentStatus.IN_REVIEW,
+                "assigned_reviewer_id": rev.id,
+            },
+            {
+                "identifier": "multi-2",
+                "evaluation_mode": EvaluationMode.RUBRIC_MANUAL,
+                "criteria": [{"id": "c2", "name": "C2", "description": "D"}],
+                "assignment_status": ReviewAssignmentStatus.IN_REVIEW,
+                "assigned_reviewer_id": rev.id,
+            },
+        ],
+    )
+    _attach_competency_to_task(db, te1.task_id)
+    _attach_competency_to_task(db, te2.task_id)
+    db.commit()
+
+    d1 = client.post(
+        f"/api/v1/reviews/tasks/{te1.id}/drafts",
+        headers=rev_headers,
+        json={"criterion_reviews": [{"criterion_id": "c1", "determination": "MET"}]},
+    ).json()["id"]
+    d2 = client.post(
+        f"/api/v1/reviews/tasks/{te2.id}/drafts",
+        headers=rev_headers,
+        json={"criterion_reviews": [{"criterion_id": "c2", "determination": "MET"}]},
+    ).json()["id"]
+
+    # Submit task 1: run remains AWAITING_MANUAL_REVIEW, zero evidence projected
+    r1 = client.post(f"/api/v1/reviews/drafts/{d1}/submit", headers=rev_headers)
+    assert r1.status_code == status.HTTP_200_OK
+    assert r1.json()["evaluation_run_status"] == "AWAITING_MANUAL_REVIEW"
+
+    db.expire_all()
+    assert db.query(EvidenceSource).count() == 0
+    assert db.query(EvidenceItem).count() == 0
+    assert db.query(VerificationResult).count() == 0
+
+    # Submit task 2: run completes and projects both tasks
+    r2 = client.post(f"/api/v1/reviews/drafts/{d2}/submit", headers=rev_headers)
+    assert r2.status_code == status.HTTP_200_OK
+    assert r2.json()["evaluation_run_status"] == "COMPLETED"
+
+    db.expire_all()
+    source = (
+        db.query(EvidenceSource)
+        .filter(
+            EvidenceSource.source_uri
+            == f"nextround://assessments/attempts/{attempt.id}"
+        )
+        .one()
+    )
+    assert (
+        db.query(EvidenceItem)
+        .filter(EvidenceItem.evidence_source_id == source.id)
+        .count()
+        == 2
+    )
+    assert (
+        db.query(VerificationResult)
+        .filter(VerificationResult.evidence_source_id == source.id)
+        .count()
+        == 2
+    )
+
+
+def test_submit_projection_failure_rolls_back_review_and_finalization(
+    tmp_path: Any,
+) -> None:
+    import pytest
+    from sqlalchemy import create_engine, event
+    from sqlalchemy.orm import sessionmaker
+
+    from app.db.session import Base
+    from app.models.evidence_item import EvidenceItem
+    from app.models.evidence_source import EvidenceSource
+    from app.models.verification_result import VerificationResult
+    from app.services.assessment_evidence_projection_service import (
+        AssessmentProjectionError,
+    )
+    from app.services.review_service import ReviewService
+
+    db_file = tmp_path / "review_projection_rollback.db"
+    isolated_engine = create_engine(
+        f"sqlite:///{db_file}",
+        connect_args={"check_same_thread": False},
+    )
+
+    @event.listens_for(isolated_engine, "connect")
+    def _do_connect(dbapi_conn: Any, _: Any) -> None:
+        dbapi_conn.isolation_level = None
+
+    @event.listens_for(isolated_engine, "begin")
+    def _do_begin(conn: Any) -> None:
+        conn.exec_driver_sql("BEGIN")
+
+    Base.metadata.create_all(bind=isolated_engine)
+    session_factory = sessionmaker(
+        bind=isolated_engine, autocommit=False, autoflush=False
+    )
+
+    s = session_factory()
+    try:
+        rev, _ = _create_user(s, email="rev_rb_proj@nextround.in", role="reviewer")
+        cand, _ = _create_user(s, email="cand_rb_proj@nextround.in", role="user")
+
+        attempt, run, [te] = _create_run_with_tasks(
+            s,
+            candidate=cand,
+            tasks_spec=[
+                {
+                    "identifier": "rb-proj-task",
+                    "evaluation_mode": EvaluationMode.RUBRIC_MANUAL,
+                    "criteria": [{"id": "c1", "name": "C1", "description": "D"}],
+                    "assignment_status": ReviewAssignmentStatus.IN_REVIEW,
+                    "assigned_reviewer_id": rev.id,
+                }
+            ],
+        )
+        _attach_competency_to_task(s, te.task_id)
+        draft = ManualReview(
+            task_evaluation_id=te.id,
+            reviewer_id=rev.id,
+            revision=1,
+            status=ManualReviewStatus.DRAFT,
+        )
+        s.add(draft)
+        s.flush()
+        s.add(
+            ManualCriterionReview(
+                manual_review_id=draft.id,
+                criterion_id="c1",
+                determination=CriterionDetermination.MET,
+                reviewer_comments="ok",
+            )
+        )
+        s.commit()
+
+        draft_id = draft.id
+        te_id = te.id
+        run_id = run.id
+        attempt_id = attempt.id
+        rev_id = rev.id
+
+        with (
+            patch(
+                "app.services.assessment_evidence_projection_service.AssessmentEvidenceProjectionService.project_completed_run",
+                side_effect=AssessmentProjectionError("Simulated projection failure"),
+            ),
+            pytest.raises(
+                AssessmentProjectionError, match="Simulated projection failure"
+            ),
+        ):
+            ReviewService(s).submit_review(review_id=draft_id, reviewer_id=rev_id)
+
+        # Outer transaction must be rolled back (not active)
+        assert s.in_transaction() is False
+
+        # Same session can be safely queried/reused without committing partial state
+        persisted_rev = s.get(ManualReview, draft_id)
+        persisted_te = s.get(TaskEvaluation, te_id)
+        persisted_run = s.get(EvaluationRun, run_id)
+        persisted_attempt = s.get(AssessmentAttempt, attempt_id)
+        assert (
+            persisted_rev is not None
+            and persisted_rev.status == ManualReviewStatus.DRAFT
+        )
+        assert persisted_te is not None and persisted_te.is_manual_complete is False
+        assert (
+            persisted_run is not None
+            and persisted_run.status == EvaluationRunStatus.AWAITING_MANUAL_REVIEW
+        )
+        assert (
+            persisted_attempt is not None
+            and persisted_attempt.status == AttemptStatus.MANUAL_REVIEW_PENDING
+        )
+        assert s.query(EvidenceSource).count() == 0
+        assert s.query(EvidenceItem).count() == 0
+        assert s.query(VerificationResult).count() == 0
+    finally:
+        s.close()
+        isolated_engine.dispose()
+
+
+def test_submit_duplicate_idempotent_does_not_duplicate_evidence(
+    client: TestClient, db: Session
+) -> None:
+    from app.models.evidence_item import EvidenceItem
+    from app.models.evidence_source import EvidenceSource
+    from app.models.verification_result import VerificationResult
+
+    rev, rev_headers = _create_user(
+        db, email="rev_dup_proj@nextround.in", role="reviewer"
+    )
+    cand, _ = _create_user(db, email="cand_dup_proj@nextround.in", role="user")
+
+    attempt, run, [te] = _create_run_with_tasks(
+        db,
+        candidate=cand,
+        tasks_spec=[
+            {
+                "identifier": "dup-proj-task",
+                "evaluation_mode": EvaluationMode.RUBRIC_MANUAL,
+                "criteria": [{"id": "c1", "name": "C1", "description": "D"}],
+                "assignment_status": ReviewAssignmentStatus.IN_REVIEW,
+                "assigned_reviewer_id": rev.id,
+            }
+        ],
+    )
+    _attach_competency_to_task(db, te.task_id)
+    db.commit()
+
+    draft_id = client.post(
+        f"/api/v1/reviews/tasks/{te.id}/drafts",
+        headers=rev_headers,
+        json={"criterion_reviews": [{"criterion_id": "c1", "determination": "MET"}]},
+    ).json()["id"]
+
+    r1 = client.post(f"/api/v1/reviews/drafts/{draft_id}/submit", headers=rev_headers)
+    r2 = client.post(f"/api/v1/reviews/drafts/{draft_id}/submit", headers=rev_headers)
+    assert r1.status_code == status.HTTP_200_OK
+    assert r2.status_code == status.HTTP_200_OK
+    assert r1.json()["evaluation_run_status"] == "COMPLETED"
+    assert r2.json()["evaluation_run_status"] == "COMPLETED"
+
+    db.expire_all()
+    source = (
+        db.query(EvidenceSource)
+        .filter(
+            EvidenceSource.source_uri
+            == f"nextround://assessments/attempts/{attempt.id}"
+        )
+        .one()
+    )
+    assert (
+        db.query(EvidenceItem)
+        .filter(EvidenceItem.evidence_source_id == source.id)
+        .count()
+        == 1
+    )
+    assert (
+        db.query(VerificationResult)
+        .filter(VerificationResult.evidence_source_id == source.id)
+        .count()
+        == 1
+    )
