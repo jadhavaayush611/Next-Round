@@ -1,5 +1,6 @@
 import uuid
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 from fastapi import HTTPException, status
@@ -838,6 +839,15 @@ def test_gap_analysis_supported_evidence_via_code_and_assessment(
         explanation="Candidate scored above mastery threshold on SQL query optimization benchmarks.",
     )
     db.add(vr_sql)
+    db.flush()
+    from app.models.verification_result import VerificationEvidence
+
+    db.add(
+        VerificationEvidence(
+            verification_result_id=vr_sql.id,
+            evidence_item_id=item_sql.id,
+        )
+    )
     db.commit()
 
     cand_skill_sql = CandidateSkill(user_id=user.id, skill_id=skill_sql.id)
@@ -1475,6 +1485,15 @@ def test_gap_analysis_supported_assessment_alongside_unrelated_contradicted_clai
         explanation="Candidate achieved 94% on verified AWS architecture exam benchmarks.",
     )
     db.add_all([vr_contradicted, vr_assessment_supported])
+    db.flush()
+    from app.models.verification_result import VerificationEvidence
+
+    db.add(
+        VerificationEvidence(
+            verification_result_id=vr_assessment_supported.id,
+            evidence_item_id=item_assess.id,
+        )
+    )
     db.commit()
 
     cand_skill = CandidateSkill(user_id=user.id, skill_id=skill.id)
@@ -1504,7 +1523,9 @@ def test_gap_analysis_supported_assessment_alongside_unrelated_contradicted_clai
     assert so_claim.latest_outcome == VerificationOutcome.CONTRADICTED
     assert so_claim.verification_result_id == vr_contradicted.id
 
-    so_assess = next(so for so in item_res.scope_outcomes if so.scope_type == "source")
+    so_assess = next(
+        so for so in item_res.scope_outcomes if so.scope_type == "evidence_item"
+    )
     assert so_assess.latest_outcome == VerificationOutcome.SUPPORTED
     assert so_assess.verification_result_id == vr_assessment_supported.id
     assert so_assess.method_version == "aws_cloud_exam_evaluator_v1"
@@ -1639,3 +1660,318 @@ def test_api_gap_analysis_authenticated_workflow(
     assert data_get["requirements"][0]["canonical_skill_name"] == "PostgreSQL"
     assert "status_summary" in data_get
     assert data_get["status_summary"]["MISSING_RECORDED_COVERAGE"] == 1
+
+
+# ==============================================================================
+# Phase 4.4.5d: Per-Task Assessment Scoping in Role Gap Analysis
+# ==============================================================================
+
+
+def _project_gap_assessment_tasks(
+    db: Session,
+    *,
+    user: User,
+    tasks_spec: list[tuple[Skill, Any]],
+) -> Any:
+    from datetime import UTC, datetime
+
+    from app.models.assessment_attempt import AssessmentAttempt, AttemptStatus
+    from app.models.assessment_definition import (
+        AssessmentDefinition,
+        AssessmentDifficulty,
+        AssessmentStatus,
+        AssessmentType,
+    )
+    from app.models.assessment_task import AssessmentTask, TaskType
+    from app.models.competency import Competency, CompetencyDimension
+    from app.models.evaluation import (
+        CriterionEvaluation,
+        EvaluationRun,
+        EvaluationRunStatus,
+        ParticipationStatus,
+        TaskEvaluation,
+    )
+    from app.models.evaluation_rubric import EvaluationMode, EvaluationRubric
+    from app.services.assessment_evidence_projection_service import (
+        AssessmentEvidenceProjectionService,
+    )
+
+    uid = uuid.uuid4().hex[:6]
+    definition = AssessmentDefinition(
+        identifier=f"gap-assess-{uid}",
+        version=1,
+        title=f"Gap Assessment {uid}",
+        description="Assessment for role gap tests.",
+        assessment_type=AssessmentType.CONCEPTUAL_KNOWLEDGE,
+        difficulty=AssessmentDifficulty.INTERMEDIATE,
+        duration_minutes=30,
+        status=AssessmentStatus.PUBLISHED,
+    )
+    db.add(definition)
+    db.flush()
+
+    attempt = AssessmentAttempt(
+        user_id=user.id,
+        assessment_definition_id=definition.id,
+        status=AttemptStatus.EVALUATED,
+        attempt_number=1,
+        started_at=datetime.now(UTC),
+        submitted_at=datetime.now(UTC),
+    )
+    db.add(attempt)
+    db.flush()
+
+    run = EvaluationRun(
+        attempt_id=attempt.id,
+        assessment_definition_id=definition.id,
+        run_number=1,
+        status=EvaluationRunStatus.COMPLETED,
+        evaluator_name="standard_assessment_evaluator",
+        evaluator_version="v1.0.0",
+        schema_version=1,
+        rubric_snapshot_hash=f"grh-{uid}",
+        submission_snapshot_hash=f"gsh-{uid}",
+        completed_at=datetime.now(UTC),
+    )
+    db.add(run)
+    db.flush()
+
+    for idx, (skill, det) in enumerate(tasks_spec):
+        comp = Competency(
+            identifier=f"gap-comp-{uid}-{idx}",
+            name=f"GapComp {uid} {idx}",
+            description="Competency for gap test.",
+            dimension=CompetencyDimension.KNOWLEDGE,
+            skill_id=skill.id,
+        )
+        db.add(comp)
+        db.flush()
+
+        task = AssessmentTask(
+            assessment_definition_id=definition.id,
+            competency_id=comp.id,
+            identifier=f"gap-task-{uid}-{idx}",
+            order_index=idx,
+            task_type=TaskType.MULTIPLE_CHOICE,
+            title=f"Gap Task {idx}",
+            prompt=f"Prompt {idx}",
+            payload={},
+            task_metadata={},
+        )
+        db.add(task)
+        db.flush()
+
+        criteria = [{"id": "c1", "name": "C1", "description": "D"}]
+        db.add(
+            EvaluationRubric(
+                task_id=task.id,
+                evaluation_mode=EvaluationMode.AUTOMATED,
+                criteria=criteria,
+                rubric_metadata={},
+            )
+        )
+        te = TaskEvaluation(
+            evaluation_run_id=run.id,
+            attempt_id=attempt.id,
+            task_id=task.id,
+            assessment_definition_id=definition.id,
+            participation_status=ParticipationStatus.ATTEMPTED,
+            evaluation_mode=EvaluationMode.AUTOMATED,
+            is_automated_complete=True,
+            is_manual_complete=True,
+            task_payload_snapshot={},
+            rubric_criteria_snapshot=criteria,
+            rubric_metadata_snapshot={},
+            submission_payload_snapshot={"selected_option_ids": ["o1"]},
+            evaluator_version="v1.0.0",
+            schema_version=1,
+        )
+        db.add(te)
+        db.flush()
+
+        db.add(
+            CriterionEvaluation(
+                task_evaluation_id=te.id,
+                criterion_id="c1",
+                determination=det,
+                rationale="Gap test rationale",
+                is_final=True,
+            )
+        )
+    db.flush()
+
+    proj = AssessmentEvidenceProjectionService(db).project_completed_run(run.id)
+    db.flush()
+    db.expire_all()
+    return proj
+
+
+def test_gap_analysis_multi_task_single_attempt_isolated_per_evidence_item(
+    db: Session,
+) -> None:
+    """Two tasks in one attempt for different skills remain isolated and do not pollute or overshadow each other."""
+    from app.models.evaluation import CriterionDetermination
+
+    user = create_test_user(db)
+    target = create_test_target(db, user)
+
+    skill_py = Skill(canonical_name="Python", category="Language", aliases=[])
+    skill_sql = Skill(canonical_name="SQL", category="Database", aliases=[])
+    db.add_all([skill_py, skill_sql])
+    db.flush()
+
+    req_py = RoleRequirement(
+        candidate_target_id=target.id,
+        skill_id=skill_py.id,
+        requirement_text="Python engineering",
+        requirement_type=RequirementType.SKILL,
+        importance=RequirementImportance.REQUIRED,
+        source_type=RequirementSourceType.JOB_DESCRIPTION,
+    )
+    req_sql = RoleRequirement(
+        candidate_target_id=target.id,
+        skill_id=skill_sql.id,
+        requirement_text="SQL query tuning",
+        requirement_type=RequirementType.SKILL,
+        importance=RequirementImportance.REQUIRED,
+        source_type=RequirementSourceType.JOB_DESCRIPTION,
+    )
+    db.add_all([req_py, req_sql])
+    db.flush()
+
+    _project_gap_assessment_tasks(
+        db,
+        user=user,
+        tasks_spec=[
+            (skill_py, CriterionDetermination.MET),
+            (skill_sql, CriterionDetermination.NOT_MET),
+        ],
+    )
+
+    report = RoleGapAnalysisService(db).analyze_target_gaps(user, target.id)
+    py_res = next(r for r in report.requirements if r.requirement_id == req_py.id)
+    sql_res = next(r for r in report.requirements if r.requirement_id == req_sql.id)
+
+    assert py_res.status == GapAnalysisStatus.SUPPORTED_EVIDENCE
+    assert len(py_res.scope_outcomes) == 1
+    assert py_res.scope_outcomes[0].scope_type == "evidence_item"
+    assert len(py_res.supporting_records.verification_result_ids) == 1
+
+    assert sql_res.status == GapAnalysisStatus.CONTRADICTED_VERIFICATION
+    assert len(sql_res.scope_outcomes) == 1
+    assert sql_res.scope_outcomes[0].scope_type == "evidence_item"
+    assert len(sql_res.supporting_records.verification_result_ids) == 1
+
+
+def test_gap_analysis_same_skill_multi_task_and_multi_attempt_per_item_scoping(
+    db: Session,
+) -> None:
+    """Two tasks for the same skill in one attempt with conflicting outcomes yield MIXED_VERIFICATION across evidence_item scopes."""
+    from app.models.evaluation import CriterionDetermination
+
+    user = create_test_user(db)
+    target = create_test_target(db, user)
+
+    skill_py = Skill(canonical_name="Python", category="Language", aliases=[])
+    db.add(skill_py)
+    db.flush()
+
+    req_py = RoleRequirement(
+        candidate_target_id=target.id,
+        skill_id=skill_py.id,
+        requirement_text="Python engineering",
+        requirement_type=RequirementType.SKILL,
+        importance=RequirementImportance.REQUIRED,
+        source_type=RequirementSourceType.JOB_DESCRIPTION,
+    )
+    db.add(req_py)
+    db.flush()
+
+    # Attempt 1: two conflicting tasks for Python
+    _project_gap_assessment_tasks(
+        db,
+        user=user,
+        tasks_spec=[
+            (skill_py, CriterionDetermination.MET),
+            (skill_py, CriterionDetermination.NOT_MET),
+        ],
+    )
+    # Attempt 2: another task for Python
+    _project_gap_assessment_tasks(
+        db,
+        user=user,
+        tasks_spec=[(skill_py, CriterionDetermination.MET)],
+    )
+
+    report = RoleGapAnalysisService(db).analyze_target_gaps(user, target.id)
+    py_res = report.requirements[0]
+
+    assert py_res.status == GapAnalysisStatus.MIXED_VERIFICATION
+    assert len(py_res.scope_outcomes) == 3
+    assert all(so.scope_type == "evidence_item" for so in py_res.scope_outcomes)
+    assert len(py_res.supporting_records.verification_result_ids) == 3
+
+
+def test_gap_analysis_unlinked_source_level_assessment_excluded(db: Session) -> None:
+    """An unlinked source-level ASSESSMENT VerificationResult must not be attributed to an EvidenceItem."""
+    from app.models.candidate_skill import CandidateSkill, CandidateSkillEvidence
+    from app.models.evidence_source import AccessMode, EvidenceSourceType
+
+    user = create_test_user(db)
+    target = create_test_target(db, user)
+
+    skill_py = Skill(canonical_name="Python", category="Language", aliases=[])
+    db.add(skill_py)
+    db.flush()
+
+    req_py = RoleRequirement(
+        candidate_target_id=target.id,
+        skill_id=skill_py.id,
+        requirement_text="Python engineering",
+        requirement_type=RequirementType.SKILL,
+        importance=RequirementImportance.REQUIRED,
+        source_type=RequirementSourceType.JOB_DESCRIPTION,
+    )
+    db.add(req_py)
+    db.flush()
+
+    source = EvidenceSource(
+        user_id=user.id,
+        source_type=EvidenceSourceType.ASSESSMENT,
+        source_uri="nextround://assessments/attempts/unlinked-gap-test",
+        access_mode=AccessMode.INTERNAL,
+        access_status=EvidenceSourceStatus.AVAILABLE,
+    )
+    db.add(source)
+    db.flush()
+
+    item = EvidenceItem(
+        evidence_source_id=source.id,
+        evidence_type=EvidenceType.ASSESSMENT_RESULT,
+        description="Unverified assessment task",
+    )
+    db.add(item)
+    db.flush()
+
+    # Unlinked source-level ASSESSMENT result (no VerificationEvidence row)
+    db.add(
+        VerificationResult(
+            evidence_source_id=source.id,
+            verification_type=VerificationType.ASSESSMENT,
+            outcome=VerificationOutcome.SUPPORTED,
+            method_version="assessment-projection-v1.0",
+            explanation="Unlinked source-level assessment result.",
+        )
+    )
+    cs = CandidateSkill(user_id=user.id, skill_id=skill_py.id)
+    db.add(cs)
+    db.flush()
+    db.add(CandidateSkillEvidence(candidate_skill_id=cs.id, evidence_item_id=item.id))
+    db.flush()
+
+    report = RoleGapAnalysisService(db).analyze_target_gaps(user, target.id)
+    res = report.requirements[0]
+
+    assert res.status == GapAnalysisStatus.ASSESSMENT_PENDING_VERIFICATION
+    assert res.scope_outcomes == []
+    assert res.supporting_records.verification_result_ids == []

@@ -97,16 +97,30 @@ class RoleGapAnalysisService:
     @staticmethod
     def _get_scoped_verification_groups(
         verification_results: list[VerificationResult],
+        vr_item_map: dict[uuid.UUID, uuid.UUID] | None = None,
     ) -> dict[tuple[str, uuid.UUID], list[VerificationResult]]:
         """
         Group verification results by specific evaluated scope.
         Preserves all historical records for auditability while preventing obsolete checks
         from overriding newer determinations for the same scope.
+        Linked ASSESSMENT checks are scoped per EvidenceItem so multiple tasks in one
+        assessment attempt never overwrite each other.
         """
         scoped_groups: dict[tuple[str, uuid.UUID], list[VerificationResult]] = {}
         for vr in verification_results:
             if vr.candidate_claim_id is not None:
                 scope_key = ("claim", vr.candidate_claim_id)
+            elif (
+                vr.verification_type == VerificationType.ASSESSMENT
+                and vr_item_map is not None
+                and vr.id in vr_item_map
+            ):
+                scope_key = ("evidence_item", vr_item_map[vr.id])
+            elif (
+                vr.verification_type == VerificationType.ASSESSMENT
+                and vr.evidence_items
+            ):
+                scope_key = ("evidence_item", vr.evidence_items[0].id)
             elif vr.evidence_source_id is not None:
                 scope_key = ("source", vr.evidence_source_id)
             else:
@@ -201,6 +215,8 @@ class RoleGapAnalysisService:
 
         evidence_sources: list[EvidenceSource] = []
         verification_results: list[VerificationResult] = []
+        seen_vr_ids: set[uuid.UUID] = set()
+        vr_item_map: dict[uuid.UUID, uuid.UUID] = {}
         assessment_items: list[EvidenceItem] = []
 
         for link in candidate_skill.evidence_links:
@@ -210,8 +226,10 @@ class RoleGapAnalysisService:
                     claim_ids.append(claim.id)
                     if claim.verification_results:
                         for vr in claim.verification_results:
-                            verification_result_ids.append(vr.id)
-                            verification_results.append(vr)
+                            if vr.id not in seen_vr_ids:
+                                seen_vr_ids.add(vr.id)
+                                verification_result_ids.append(vr.id)
+                                verification_results.append(vr)
             elif link.evidence_item_id:
                 item = link.evidence_item
                 if (
@@ -222,17 +240,36 @@ class RoleGapAnalysisService:
                     evidence_item_ids.append(item.id)
                     if item.evidence_type == EvidenceType.ASSESSMENT_RESULT:
                         assessment_items.append(item)
+                    if item.verification_results:
+                        for vr in item.verification_results:
+                            vr_item_map.setdefault(vr.id, item.id)
+                            if vr.id not in seen_vr_ids:
+                                seen_vr_ids.add(vr.id)
+                                verification_result_ids.append(vr.id)
+                                verification_results.append(vr)
                     if item.evidence_source_id:
                         evidence_source_ids.append(item.evidence_source_id)
                         evidence_sources.append(item.evidence_source)
                         if item.evidence_source.verification_results:
                             for vr in item.evidence_source.verification_results:
-                                verification_result_ids.append(vr.id)
-                                verification_results.append(vr)
-                    if item.verification_results:
-                        for vr in item.verification_results:
-                            verification_result_ids.append(vr.id)
-                            verification_results.append(vr)
+                                linked_item_ids = {
+                                    ei.id for ei in (vr.evidence_items or [])
+                                }
+                                # Unlinked ASSESSMENT results must never be inferred from a shared source
+                                if (
+                                    vr.verification_type == VerificationType.ASSESSMENT
+                                    and not linked_item_ids
+                                ):
+                                    continue
+                                # Exclude verification results explicitly linked to a different EvidenceItem
+                                if linked_item_ids and item.id not in linked_item_ids:
+                                    continue
+                                if item.id in linked_item_ids:
+                                    vr_item_map.setdefault(vr.id, item.id)
+                                if vr.id not in seen_vr_ids:
+                                    seen_vr_ids.add(vr.id)
+                                    verification_result_ids.append(vr.id)
+                                    verification_results.append(vr)
 
         # Deduplicate IDs preserving order
         claim_ids = list(dict.fromkeys(claim_ids))
@@ -332,7 +369,9 @@ class RoleGapAnalysisService:
             )
 
         # 7. Evaluate latest verification result per distinct target scope
-        scoped_groups = self._get_scoped_verification_groups(verification_results)
+        scoped_groups = self._get_scoped_verification_groups(
+            verification_results, vr_item_map=vr_item_map
+        )
         scope_outcomes, latest_results = self._build_scope_outcomes(scoped_groups)
 
         contradicted_results = [
