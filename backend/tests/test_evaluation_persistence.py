@@ -420,10 +420,12 @@ def test_task_evaluation_composite_foreign_key_integrity(db: Session) -> None:
                 db.flush()
     finally:
         if is_sqlite:
+            db.rollback()
             with engine_obj.connect().execution_options(
                 isolation_level="AUTOCOMMIT"
             ) as raw_conn:
                 raw_conn.execute(text("PRAGMA foreign_keys = OFF;"))
+                assert raw_conn.execute(text("PRAGMA foreign_keys")).scalar() == 0
 
 
 # ==============================================================================
@@ -752,10 +754,12 @@ def test_manual_review_on_delete_restrict_protects_history(db: Session) -> None:
                 db.flush()
     finally:
         if is_sqlite:
+            db.rollback()
             with engine_obj.connect().execution_options(
                 isolation_level="AUTOCOMMIT"
             ) as raw_conn:
                 raw_conn.execute(text("PRAGMA foreign_keys = OFF;"))
+                assert raw_conn.execute(text("PRAGMA foreign_keys")).scalar() == 0
 
 
 # ==============================================================================

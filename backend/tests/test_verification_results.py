@@ -1,5 +1,6 @@
 import uuid
 from datetime import UTC, datetime
+from typing import Any
 
 import pytest
 from fastapi import HTTPException, status
@@ -732,126 +733,169 @@ def test_repository_update_and_remove_blocked_for_immutability(
     assert "immutable audit records and cannot be deleted" in str(exc_rm.value)
 
 
+def _sqlite_enable_fk(db: Session) -> tuple[bool, Any, int | None]:
+    bind = db.get_bind()
+    is_sqlite = bool(bind and bind.dialect.name == "sqlite")
+    engine_obj: Any = getattr(bind, "engine", bind)
+    prev_fk: int | None = None
+    if is_sqlite:
+        with engine_obj.connect().execution_options(
+            isolation_level="AUTOCOMMIT"
+        ) as raw_conn:
+            prev_fk = raw_conn.execute(text("PRAGMA foreign_keys")).scalar()
+            raw_conn.execute(text("PRAGMA foreign_keys = ON"))
+            assert raw_conn.execute(text("PRAGMA foreign_keys")).scalar() == 1
+    return is_sqlite, engine_obj, prev_fk
+
+
+def _sqlite_restore_fk(
+    db: Session, is_sqlite: bool, engine_obj: Any, prev_fk: int | None
+) -> None:
+    if not is_sqlite:
+        return
+    db.rollback()
+    with engine_obj.connect().execution_options(
+        isolation_level="AUTOCOMMIT"
+    ) as raw_conn:
+        dbapi_conn = raw_conn.connection.dbapi_connection
+        if dbapi_conn is not None and getattr(dbapi_conn, "in_transaction", False):
+            dbapi_conn.rollback()
+        raw_conn.execute(text(f"PRAGMA foreign_keys = {'ON' if prev_fk else 'OFF'}"))
+        assert raw_conn.execute(text("PRAGMA foreign_keys")).scalar() == prev_fk
+
+
 def test_deleting_claim_blocked_by_restrict_constraint(db: Session) -> None:
     """Verifies that ON DELETE RESTRICT on candidate_claim_id prevents deleting a claim with verification results."""
-    db.execute(text("PRAGMA foreign_keys = ON"))
-    user = create_test_user(db, "del_claim_user")
-    claim = create_test_claim(db, user)
-    service = VerificationResultService(db)
+    is_sqlite, engine_obj, prev_fk = _sqlite_enable_fk(db)
+    try:
+        user = create_test_user(db, "del_claim_user")
+        claim = create_test_claim(db, user)
+        service = VerificationResultService(db)
 
-    service.create_verification_result(
-        VerificationResultCreate(
-            candidate_claim_id=claim.id,
-            verification_type=VerificationType.CLAIM_SUPPORT,
-            outcome=VerificationOutcome.SUPPORTED,
-            method_version="v1",
-            explanation="Claim check",
-        ),
-        user=user,
-    )
+        service.create_verification_result(
+            VerificationResultCreate(
+                candidate_claim_id=claim.id,
+                verification_type=VerificationType.CLAIM_SUPPORT,
+                outcome=VerificationOutcome.SUPPORTED,
+                method_version="v1",
+                explanation="Claim check",
+            ),
+            user=user,
+        )
 
-    with pytest.raises(IntegrityError):
-        with db.begin_nested():
-            db.delete(claim)
+        with pytest.raises(IntegrityError):
+            with db.begin_nested():
+                db.delete(claim)
 
-    db.expire_all()
-    preserved = db.get(CandidateClaim, claim.id)
-    assert preserved is not None
+        db.expire_all()
+        preserved = db.get(CandidateClaim, claim.id)
+        assert preserved is not None
+    finally:
+        _sqlite_restore_fk(db, is_sqlite, engine_obj, prev_fk)
 
 
 def test_deleting_source_blocked_by_restrict_constraint(db: Session) -> None:
     """Verifies that ON DELETE RESTRICT on evidence_source_id prevents deleting a source with verification results."""
-    db.execute(text("PRAGMA foreign_keys = ON"))
-    user = create_test_user(db, "del_src_user")
-    source = create_test_source(db, user)
-    service = VerificationResultService(db)
+    is_sqlite, engine_obj, prev_fk = _sqlite_enable_fk(db)
+    try:
+        user = create_test_user(db, "del_src_user")
+        source = create_test_source(db, user)
+        service = VerificationResultService(db)
 
-    service.create_verification_result(
-        VerificationResultCreate(
-            evidence_source_id=source.id,
-            verification_type=VerificationType.SOURCE_EXISTENCE,
-            outcome=VerificationOutcome.SUPPORTED,
-            method_version="v1",
-            explanation="Source existence check",
-        ),
-        user=user,
-    )
+        service.create_verification_result(
+            VerificationResultCreate(
+                evidence_source_id=source.id,
+                verification_type=VerificationType.SOURCE_EXISTENCE,
+                outcome=VerificationOutcome.SUPPORTED,
+                method_version="v1",
+                explanation="Source existence check",
+            ),
+            user=user,
+        )
 
-    with pytest.raises(IntegrityError):
-        with db.begin_nested():
-            db.delete(source)
+        with pytest.raises(IntegrityError):
+            with db.begin_nested():
+                db.delete(source)
 
-    db.expire_all()
-    preserved = db.get(EvidenceSource, source.id)
-    assert preserved is not None
+        db.expire_all()
+        preserved = db.get(EvidenceSource, source.id)
+        assert preserved is not None
+    finally:
+        _sqlite_restore_fk(db, is_sqlite, engine_obj, prev_fk)
 
 
 def test_deleting_evidence_item_blocked_by_restrict_constraint(
     db: Session,
 ) -> None:
     """Verifies that ON DELETE RESTRICT in verification_evidence prevents deleting an evidence item linked to a verification result."""
-    db.execute(text("PRAGMA foreign_keys = ON"))
-    user = create_test_user(db, "del_item_user")
-    source = create_test_source(db, user)
-    item = create_test_item(db, source)
-    service = VerificationResultService(db)
+    is_sqlite, engine_obj, prev_fk = _sqlite_enable_fk(db)
+    try:
+        user = create_test_user(db, "del_item_user")
+        source = create_test_source(db, user)
+        item = create_test_item(db, source)
+        service = VerificationResultService(db)
 
-    service.create_verification_result(
-        VerificationResultCreate(
-            evidence_source_id=source.id,
-            verification_type=VerificationType.SOURCE_EXISTENCE,
-            outcome=VerificationOutcome.SUPPORTED,
-            method_version="v1",
-            explanation="Check linking evidence item",
-            evidence_item_ids=[item.id],
-        ),
-        user=user,
-    )
+        service.create_verification_result(
+            VerificationResultCreate(
+                evidence_source_id=source.id,
+                verification_type=VerificationType.SOURCE_EXISTENCE,
+                outcome=VerificationOutcome.SUPPORTED,
+                method_version="v1",
+                explanation="Check linking evidence item",
+                evidence_item_ids=[item.id],
+            ),
+            user=user,
+        )
 
-    with pytest.raises(IntegrityError):
-        with db.begin_nested():
-            db.execute(
-                text("DELETE FROM evidence_items WHERE id = :id"),
-                {"id": item.id.hex},
-            )
+        with pytest.raises(IntegrityError):
+            with db.begin_nested():
+                db.execute(
+                    text("DELETE FROM evidence_items WHERE id = :id"),
+                    {"id": item.id.hex},
+                )
 
-    db.expire_all()
-    preserved = db.get(EvidenceItem, item.id)
-    assert preserved is not None
+        db.expire_all()
+        preserved = db.get(EvidenceItem, item.id)
+        assert preserved is not None
+    finally:
+        _sqlite_restore_fk(db, is_sqlite, engine_obj, prev_fk)
 
 
 def test_deleting_verification_result_with_evidence_blocked_by_restrict(
     db: Session,
 ) -> None:
     """Verifies that ON DELETE RESTRICT prevents deleting a verification result while rows in verification_evidence exist."""
-    db.execute(text("PRAGMA foreign_keys = ON"))
-    user = create_test_user(db, "del_verif_user")
-    source = create_test_source(db, user)
-    item = create_test_item(db, source)
-    service = VerificationResultService(db)
+    is_sqlite, engine_obj, prev_fk = _sqlite_enable_fk(db)
+    try:
+        user = create_test_user(db, "del_verif_user")
+        source = create_test_source(db, user)
+        item = create_test_item(db, source)
+        service = VerificationResultService(db)
 
-    created = service.create_verification_result(
-        VerificationResultCreate(
-            evidence_source_id=source.id,
-            verification_type=VerificationType.SOURCE_EXISTENCE,
-            outcome=VerificationOutcome.SUPPORTED,
-            method_version="v1",
-            explanation="Check linking evidence item",
-            evidence_item_ids=[item.id],
-        ),
-        user=user,
-    )
+        created = service.create_verification_result(
+            VerificationResultCreate(
+                evidence_source_id=source.id,
+                verification_type=VerificationType.SOURCE_EXISTENCE,
+                outcome=VerificationOutcome.SUPPORTED,
+                method_version="v1",
+                explanation="Check linking evidence item",
+                evidence_item_ids=[item.id],
+            ),
+            user=user,
+        )
 
-    with pytest.raises(IntegrityError):
-        with db.begin_nested():
-            db.execute(
-                text("DELETE FROM verification_results WHERE id = :id"),
-                {"id": created.id.hex},
-            )
+        with pytest.raises(IntegrityError):
+            with db.begin_nested():
+                db.execute(
+                    text("DELETE FROM verification_results WHERE id = :id"),
+                    {"id": created.id.hex},
+                )
 
-    db.expire_all()
-    preserved = db.get(VerificationResult, created.id)
-    assert preserved is not None
+        db.expire_all()
+        preserved = db.get(VerificationResult, created.id)
+        assert preserved is not None
+    finally:
+        _sqlite_restore_fk(db, is_sqlite, engine_obj, prev_fk)
 
 
 # =========================================================================

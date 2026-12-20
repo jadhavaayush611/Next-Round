@@ -61,8 +61,12 @@ class EvidenceItem(Base):
             "evidence_source_id",
             "source_locator",
             unique=True,
-            postgresql_where=text("source_locator IS NOT NULL"),
-            sqlite_where=text("source_locator IS NOT NULL"),
+            postgresql_where=text(
+                "evidence_type = 'ASSESSMENT_RESULT' AND source_locator IS NOT NULL"
+            ),
+            sqlite_where=text(
+                "evidence_type = 'ASSESSMENT_RESULT' AND source_locator IS NOT NULL"
+            ),
         ),
     )
 

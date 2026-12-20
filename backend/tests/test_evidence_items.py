@@ -1,5 +1,6 @@
 import uuid
 from datetime import UTC, datetime
+from typing import Any
 
 import pytest
 from fastapi import HTTPException, status
@@ -335,33 +336,59 @@ def test_deleting_source_blocked_by_restrict_constraint(db: Session) -> None:
     EvidenceSource while dependent EvidenceItem records exist, guaranteeing observations
     cannot be silently erased.
     """
-    db.execute(text("PRAGMA foreign_keys = ON"))
-    user = create_test_user(db, "restrict_user")
-    source = create_test_source(db, user)
+    bind = db.get_bind()
+    is_sqlite = bool(bind and bind.dialect.name == "sqlite")
+    engine_obj: Any = getattr(bind, "engine", bind)
+    prev_fk: int | None = None
+    if is_sqlite:
+        with engine_obj.connect().execution_options(
+            isolation_level="AUTOCOMMIT"
+        ) as raw_conn:
+            prev_fk = raw_conn.execute(text("PRAGMA foreign_keys")).scalar()
+            raw_conn.execute(text("PRAGMA foreign_keys = ON"))
+            assert raw_conn.execute(text("PRAGMA foreign_keys")).scalar() == 1
+    try:
+        user = create_test_user(db, "restrict_user")
+        source = create_test_source(db, user)
 
-    item = EvidenceItem(
-        evidence_source_id=source.id,
-        evidence_type=EvidenceType.REPOSITORY_METADATA,
-        description="Dependency inspection observation",
-    )
-    db.add(item)
-    db.commit()
+        item = EvidenceItem(
+            evidence_source_id=source.id,
+            evidence_type=EvidenceType.REPOSITORY_METADATA,
+            description="Dependency inspection observation",
+        )
+        db.add(item)
+        db.commit()
 
-    source_id = source.id
-    item_id = item.id
+        source_id = source.id
+        item_id = item.id
 
-    # Attempting to delete the EvidenceSource must fail due to ON DELETE RESTRICT
-    with pytest.raises(IntegrityError):
-        with db.begin_nested():
-            db.delete(source)
+        # Attempting to delete the EvidenceSource must fail due to ON DELETE RESTRICT
+        with pytest.raises(IntegrityError):
+            with db.begin_nested():
+                db.delete(source)
 
-    # Verify source and item both remain intact in database
-    db.expire_all()
-    preserved_source = db.get(EvidenceSource, source_id)
-    assert preserved_source is not None
-    preserved_item = db.get(EvidenceItem, item_id)
-    assert preserved_item is not None
-    assert preserved_item.evidence_source_id == source_id
+        # Verify source and item both remain intact in database
+        db.expire_all()
+        preserved_source = db.get(EvidenceSource, source_id)
+        assert preserved_source is not None
+        preserved_item = db.get(EvidenceItem, item_id)
+        assert preserved_item is not None
+        assert preserved_item.evidence_source_id == source_id
+    finally:
+        if is_sqlite:
+            db.rollback()
+            with engine_obj.connect().execution_options(
+                isolation_level="AUTOCOMMIT"
+            ) as raw_conn:
+                dbapi_conn = raw_conn.connection.dbapi_connection
+                if dbapi_conn is not None and getattr(
+                    dbapi_conn, "in_transaction", False
+                ):
+                    dbapi_conn.rollback()
+                raw_conn.execute(
+                    text(f"PRAGMA foreign_keys = {'ON' if prev_fk else 'OFF'}")
+                )
+                assert raw_conn.execute(text("PRAGMA foreign_keys")).scalar() == prev_fk
 
 
 # =========================================================================

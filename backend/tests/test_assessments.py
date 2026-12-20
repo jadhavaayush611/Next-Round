@@ -908,20 +908,25 @@ def test_seed_assessment_catalog_idempotent(db: Session) -> None:
     assert total >= 2
 
     # Verified: distributed-systems-tradeoffs is not published
-    identifiers = [d.identifier for d in definitions]
-    assert "distributed-systems-tradeoffs" not in identifiers
-    assert "python-backend-foundations" in identifiers
-    assert "sql-database-fundamentals" in identifiers
+    by_identifier = {d.identifier: d for d in definitions}
+    assert "distributed-systems-tradeoffs" not in by_identifier
 
-    # All published assessments are focused on programming / databases / REST
-    assert all(
-        d.assessment_type == AssessmentType.PRACTICAL_CODING for d in definitions
-    )
+    expected_types = {
+        "python-backend-foundations": AssessmentType.PRACTICAL_CODING,
+        "sql-database-fundamentals": AssessmentType.PRACTICAL_CODING,
+        "python-memory-and-gil-mcq": AssessmentType.CONCEPTUAL_KNOWLEDGE,
+    }
+    for identifier, expected_type in expected_types.items():
+        assert identifier in by_identifier
+        assert by_identifier[identifier].assessment_type == expected_type
 
-    # Second execution must not duplicate or crash
+    # Second execution must not duplicate or mutate catalog types
     seed_assessment_catalog(db)
     definitions_after, total_after = def_repo.list_latest_published()
     assert total_after == total
+    assert {d.identifier: d.assessment_type for d in definitions_after} == {
+        d.identifier: d.assessment_type for d in definitions
+    }
 
 
 def test_create_task_rejects_inactive_competency(

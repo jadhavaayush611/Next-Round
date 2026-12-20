@@ -804,36 +804,64 @@ def test_delete_parse_with_claims_blocked_by_restrict_constraint(
     db: Session,
 ) -> None:
     """Verifies that deleting a ResumeParse with associated CandidateClaim records is blocked by ON DELETE RESTRICT."""
+    from typing import Any
+
     from sqlalchemy import text
 
-    db.execute(text("PRAGMA foreign_keys = ON"))
-    user = create_user_model(db, "db_restrict_user")
-    parse = create_ready_resume_parse(db, user)
+    bind = db.get_bind()
+    is_sqlite = bool(bind and bind.dialect.name == "sqlite")
+    engine_obj: Any = getattr(bind, "engine", bind)
+    prev_fk: int | None = None
+    if is_sqlite:
+        with engine_obj.connect().execution_options(
+            isolation_level="AUTOCOMMIT"
+        ) as raw_conn:
+            prev_fk = raw_conn.execute(text("PRAGMA foreign_keys")).scalar()
+            raw_conn.execute(text("PRAGMA foreign_keys = ON"))
+            assert raw_conn.execute(text("PRAGMA foreign_keys")).scalar() == 1
+    try:
+        user = create_user_model(db, "db_restrict_user")
+        parse = create_ready_resume_parse(db, user)
 
-    claim = CandidateClaim(
-        user_id=user.id,
-        resume_parse_id=parse.id,
-        claim_type=ClaimType.SKILL,
-        claim_text="Python",
-        canonical_path="/skills/0/skills/0",
-        origin=ClaimOrigin.RESUME,
-    )
-    db.add(claim)
-    db.commit()
+        claim = CandidateClaim(
+            user_id=user.id,
+            resume_parse_id=parse.id,
+            claim_type=ClaimType.SKILL,
+            claim_text="Python",
+            canonical_path="/skills/0/skills/0",
+            origin=ClaimOrigin.RESUME,
+        )
+        db.add(claim)
+        db.commit()
 
-    parse_id = parse.id
-    claim_id = claim.id
+        parse_id = parse.id
+        claim_id = claim.id
 
-    # Attempting to delete the referenced ResumeParse must be rejected with IntegrityError
-    with pytest.raises(IntegrityError):
-        with db.begin_nested():
-            db.delete(parse)
+        # Attempting to delete the referenced ResumeParse must be rejected with IntegrityError
+        with pytest.raises(IntegrityError):
+            with db.begin_nested():
+                db.delete(parse)
 
-    # Verify parse still exists and claim provenance remains intact
-    fetched_parse = db.get(ResumeParse, parse_id)
-    assert fetched_parse is not None
-    fetched_claim = db.get(CandidateClaim, claim_id)
-    assert fetched_claim is not None
+        # Verify parse still exists and claim provenance remains intact
+        fetched_parse = db.get(ResumeParse, parse_id)
+        assert fetched_parse is not None
+        fetched_claim = db.get(CandidateClaim, claim_id)
+        assert fetched_claim is not None
+    finally:
+        if is_sqlite:
+            db.rollback()
+            with engine_obj.connect().execution_options(
+                isolation_level="AUTOCOMMIT"
+            ) as raw_conn:
+                dbapi_conn = raw_conn.connection.dbapi_connection
+                if dbapi_conn is not None and getattr(
+                    dbapi_conn, "in_transaction", False
+                ):
+                    dbapi_conn.rollback()
+                raw_conn.execute(
+                    text(f"PRAGMA foreign_keys = {'ON' if prev_fk else 'OFF'}")
+                )
+                assert raw_conn.execute(text("PRAGMA foreign_keys")).scalar() == prev_fk
 
 
 def test_create_target_concurrency_conflict_returns_409(
