@@ -24,9 +24,11 @@ class AssessmentAttemptRepository(BaseRepository[AssessmentAttempt]):
 
     def _apply_for_update(self, stmt: Any) -> Any:
         """
-        Applies row-level FOR UPDATE locking when supported by dialect (PostgreSQL).
+        Applies row-level FOR UPDATE locking when supported by dialect (PostgreSQL)
+        and refreshes the SQLAlchemy identity map with populate_existing=True.
         SQLite runs tests in transaction-level serializable mode and ignores row-level FOR UPDATE.
         """
+        stmt = stmt.execution_options(populate_existing=True)
         bind = self.db.get_bind()
         if bind and bind.dialect.name == "postgresql":
             return stmt.with_for_update()

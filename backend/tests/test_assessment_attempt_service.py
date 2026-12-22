@@ -13,7 +13,7 @@ from app.models.assessment_definition import (
     AssessmentType,
 )
 from app.models.assessment_task import AssessmentTask, TaskType
-from app.models.task_submission import TaskSubmissionStatus
+from app.models.task_submission import TaskSubmission, TaskSubmissionStatus
 from app.models.user import User
 from app.schemas.task_submission import (
     MAX_SUBMISSION_PAYLOAD_BYTES,
@@ -21,6 +21,7 @@ from app.schemas.task_submission import (
     canonical_json_dumps,
 )
 from app.services.assessment_attempt_service import (
+    AssessmentAttemptError,
     AssessmentAttemptService,
     AssessmentUnavailableError,
     AttemptExpiredError,
@@ -1192,3 +1193,268 @@ def test_apply_expiration_missing_attempt_raises_not_found(db: Session) -> None:
 
     with pytest.raises(AttemptNotFoundError, match="was not found in database"):
         service._apply_expiration(transient_attempt, raise_error=True)
+
+
+def test_for_update_refreshes_stale_identity_map_state(db: Session) -> None:
+    """
+    Verifies that AssessmentAttemptRepository and TaskSubmissionRepository
+    with for_update=True use populate_existing=True to refresh stale identity-map
+    state committed by another transaction.
+    """
+    from app.repositories.assessment_attempt import AssessmentAttemptRepository
+    from app.repositories.task_submission import TaskSubmissionRepository
+
+    user = create_test_user(db, prefix="stale_idmap")
+    definition = create_test_definition(db, "eval-stale-idmap")
+    task = (
+        db.query(AssessmentTask)
+        .filter(
+            AssessmentTask.assessment_definition_id == definition.id,
+            AssessmentTask.task_type == TaskType.FREE_RESPONSE,
+        )
+        .one()
+    )
+    service = AssessmentAttemptService(db)
+    attempt = service.initialize_attempt(user.id, definition.id)
+    service.start_attempt(attempt.id, user.id)
+
+    # Pre-load both attempt and submission into db's identity map
+    attempt_repo = AssessmentAttemptRepository(db)
+    sub_repo = TaskSubmissionRepository(db)
+    cached_attempt = attempt_repo.get_candidate_attempt(
+        attempt.id, user.id, for_update=False
+    )
+    cached_sub = sub_repo.get_submission(attempt.id, task.id, for_update=False)
+    assert (
+        cached_attempt is not None
+        and cached_attempt.status == AttemptStatus.IN_PROGRESS
+    )
+    assert cached_sub is not None and cached_sub.revision == 1
+
+    # Commit concurrent updates in a separate session
+    bind = db.get_bind()
+    with Session(bind=bind) as other_db:
+        from sqlalchemy import update as sa_update
+
+        other_db.execute(
+            sa_update(AssessmentAttempt)
+            .where(AssessmentAttempt.id == attempt.id)
+            .values(status=AttemptStatus.SUBMITTED)
+        )
+        other_db.execute(
+            sa_update(TaskSubmission)
+            .where(
+                TaskSubmission.attempt_id == attempt.id,
+                TaskSubmission.task_id == task.id,
+            )
+            .values(revision=2)
+        )
+        other_db.commit()
+
+    # Locked queries must refresh the identity map from committed DB state
+    locked_attempt = attempt_repo.get_candidate_attempt(
+        attempt.id, user.id, for_update=True
+    )
+    locked_sub = sub_repo.get_submission(attempt.id, task.id, for_update=True)
+    assert locked_attempt is not None
+    assert locked_attempt.status == AttemptStatus.SUBMITTED
+    assert locked_sub is not None
+    assert locked_sub.revision == 2
+
+
+def test_post_lock_expiry_revalidation_preserves_unrelated_session_state(
+    db: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Verifies post-lock expiry revalidation in save_task_submission, submit_attempt,
+    and abandon_attempt, and verifies the transaction-ownership invariant:
+    - Read-only prior SELECTs (e.g. get_current_user) are permitted and EXPIRED is persisted.
+    - Unrelated dirty/new ORM objects in self.db are explicitly rejected without
+      accidentally committing or discarding them.
+    """
+    user = create_test_user(db, prefix="post_lock_exp")
+    definition = create_test_definition(db, "eval-post-lock-exp", duration_minutes=30)
+    task = (
+        db.query(AssessmentTask)
+        .filter(
+            AssessmentTask.assessment_definition_id == definition.id,
+            AssessmentTask.task_type == TaskType.FREE_RESPONSE,
+        )
+        .one()
+    )
+    service = AssessmentAttemptService(db)
+    attempt = service.initialize_attempt(user.id, definition.id)
+    service.start_attempt(attempt.id, user.id)
+
+    # 1. Read-only SELECT (simulating get_current_user) followed by post-lock expiry
+    calls = 0
+
+    def _flip_expired(
+        self: AssessmentAttemptService,
+        att: AssessmentAttempt,
+        now: datetime | None = None,
+    ) -> bool:
+        nonlocal calls
+        calls += 1
+        return calls >= 2
+
+    monkeypatch.setattr(AssessmentAttemptService, "_is_expired", _flip_expired)
+    db.get(User, user.id)  # read-only SELECT starts/uses transaction
+    with pytest.raises(AttemptExpiredError):
+        service.save_task_submission(
+            attempt_id=attempt.id,
+            task_id=task.id,
+            user_id=user.id,
+            submission_payload={"response_text": "Too late"},
+            expected_revision=1,
+        )
+
+    with Session(bind=db.get_bind()) as check_db:
+        persisted = check_db.get(AssessmentAttempt, attempt.id)
+        assert persisted is not None and persisted.status == AttemptStatus.EXPIRED
+
+    # 2. Dirty ORM session: explicitly rejected without committing or discarding unrelated objects
+    attempt2 = service.initialize_attempt(user.id, definition.id)
+    service.start_attempt(attempt2.id, user.id)
+    calls = 0
+    user.name = "Dirty Unrelated Name"
+    unrelated_def = AssessmentDefinition(
+        identifier="unrelated-unsaved-def",
+        version=1,
+        title="Unsaved",
+        description="Unsaved",
+        assessment_type=AssessmentType.PRACTICAL_CODING,
+        difficulty=AssessmentDifficulty.BEGINNER,
+        status=AssessmentStatus.DRAFT,
+    )
+    db.add(unrelated_def)
+    assert user in db.dirty
+    assert unrelated_def in db.new
+
+    with pytest.raises(AssessmentAttemptError, match="clean session"):
+        service.submit_attempt(attempt2.id, user.id)
+
+    assert user in db.dirty
+    assert unrelated_def in db.new
+    with Session(bind=db.get_bind()) as check_db:
+        assert (
+            check_db.query(AssessmentDefinition)
+            .filter(AssessmentDefinition.identifier == "unrelated-unsaved-def")
+            .count()
+            == 0
+        )
+
+
+def test_snapshot_hash_extraction_byte_for_byte_compatibility(db: Session) -> None:
+    """
+    Verifies byte-for-byte compatibility between AssessmentAttemptService._compute_snapshot_hashes
+    and the extracted snapshot_hash helper functions.
+    """
+    import hashlib
+    import json
+
+    from app.services.snapshot_hash import (
+        compute_rubric_snapshot_hash,
+        compute_submission_snapshot_hash,
+    )
+
+    user = create_test_user(db, prefix="hash_compat")
+    definition = create_test_definition(db, "eval-hash-compat")
+    tasks = (
+        db.query(AssessmentTask)
+        .filter(AssessmentTask.assessment_definition_id == definition.id)
+        .order_by(AssessmentTask.order_index.asc())
+        .all()
+    )
+    free_task = next(t for t in tasks if t.task_type == TaskType.FREE_RESPONSE)
+    service = AssessmentAttemptService(db)
+    attempt = service.initialize_attempt(user.id, definition.id)
+    service.start_attempt(attempt.id, user.id)
+    service.save_task_submission(
+        attempt_id=attempt.id,
+        task_id=free_task.id,
+        user_id=user.id,
+        submission_payload={"response_text": "Canonical payload"},
+        expected_revision=1,
+    )
+
+    refreshed = db.get(AssessmentAttempt, attempt.id)
+    assert refreshed is not None
+    svc_rubric_hash, svc_sub_hash = service._compute_snapshot_hashes(refreshed)
+
+    helper_rubric_hash = compute_rubric_snapshot_hash(
+        assessment_definition_id=definition.id,
+        version=definition.version,
+        tasks=tasks,
+    )
+    subs = (
+        db.query(TaskSubmission)
+        .filter(TaskSubmission.attempt_id == attempt.id)
+        .order_by(TaskSubmission.task_id.asc())
+        .all()
+    )
+    helper_sub_hash = compute_submission_snapshot_hash(
+        attempt_id=attempt.id,
+        attempt_number=attempt.attempt_number,
+        submissions=subs,
+    )
+
+    # Verify byte-for-byte equality with direct canonical JSON serialization
+    expected_rubric_json = json.dumps(
+        {
+            "assessment_definition_id": str(definition.id),
+            "version": definition.version,
+            "tasks": [
+                {
+                    "task_id": str(t.id),
+                    "identifier": t.identifier,
+                    "order_index": t.order_index,
+                    "task_type": t.task_type.value,
+                    "payload": dict(t.payload or {}),
+                    "evaluation_mode": (
+                        t.rubric.evaluation_mode.value if t.rubric else None
+                    ),
+                    "criteria": (
+                        list(t.rubric.criteria)
+                        if t.rubric and t.rubric.criteria
+                        else []
+                    ),
+                    "metadata": (
+                        dict(t.rubric.rubric_metadata)
+                        if t.rubric and t.rubric.rubric_metadata
+                        else {}
+                    ),
+                }
+                for t in tasks
+            ],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    expected_sub_json = json.dumps(
+        {
+            "attempt_id": str(attempt.id),
+            "attempt_number": attempt.attempt_number,
+            "submissions": [
+                {
+                    "task_id": str(s.task_id),
+                    "revision": s.revision,
+                    "status": s.status.value,
+                    "payload": dict(s.submission_payload or {}),
+                }
+                for s in subs
+            ],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+
+    assert svc_rubric_hash == helper_rubric_hash
+    assert svc_sub_hash == helper_sub_hash
+    assert (
+        svc_rubric_hash
+        == hashlib.sha256(expected_rubric_json.encode("utf-8")).hexdigest()
+    )
+    assert svc_sub_hash == hashlib.sha256(expected_sub_json.encode("utf-8")).hexdigest()

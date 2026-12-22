@@ -1261,3 +1261,361 @@ def test_unlinked_source_level_assessment_not_attributed_to_evidence_item(
     assert cov.assessment_outcomes == []
     assert cov.source_outcomes == []
     assert cov.coverage_status == CandidateSkillCoverageStatus.UNVERIFIED_EVIDENCE
+
+
+def _add_completed_run_for_attempt(
+    db: Session,
+    *,
+    attempt_id: uuid.UUID,
+    definition_id: uuid.UUID,
+    task_id: uuid.UUID,
+    run_number: int,
+    determination: Any,
+    status: Any = None,
+) -> Any:
+    """Helper to create an EvaluationRun (and TaskEvaluation if COMPLETED) for an existing attempt."""
+    from app.models.evaluation import (
+        CriterionEvaluation,
+        EvaluationRun,
+        EvaluationRunStatus,
+        ParticipationStatus,
+        TaskEvaluation,
+    )
+    from app.models.evaluation_rubric import EvaluationMode
+    from app.services.assessment_evidence_projection_service import (
+        AssessmentEvidenceProjectionService,
+    )
+
+    run_status = status or EvaluationRunStatus.COMPLETED
+    run = EvaluationRun(
+        attempt_id=attempt_id,
+        assessment_definition_id=definition_id,
+        run_number=run_number,
+        status=run_status,
+        evaluator_name="standard_assessment_evaluator",
+        evaluator_version="v1.0.0",
+        schema_version=1,
+        rubric_snapshot_hash=f"r-{run_number}",
+        submission_snapshot_hash=f"s-{run_number}",
+        completed_at=datetime.now(UTC)
+        if run_status == EvaluationRunStatus.COMPLETED
+        else None,
+    )
+    db.add(run)
+    db.flush()
+
+    if run_status == EvaluationRunStatus.COMPLETED:
+        criteria = [{"id": "c1", "name": "C1", "description": "D"}]
+        te = TaskEvaluation(
+            evaluation_run_id=run.id,
+            attempt_id=attempt_id,
+            task_id=task_id,
+            assessment_definition_id=definition_id,
+            participation_status=ParticipationStatus.ATTEMPTED,
+            evaluation_mode=EvaluationMode.AUTOMATED,
+            is_automated_complete=True,
+            is_manual_complete=True,
+            task_payload_snapshot={},
+            rubric_criteria_snapshot=criteria,
+            rubric_metadata_snapshot={},
+            submission_payload_snapshot={"selected_option_ids": ["o1"]},
+            evaluator_version="v1.0.0",
+            schema_version=1,
+        )
+        db.add(te)
+        db.flush()
+        db.add(
+            CriterionEvaluation(
+                task_evaluation_id=te.id,
+                criterion_id="c1",
+                determination=determination,
+                rationale="Re-eval rationale",
+                is_final=True,
+            )
+        )
+        db.flush()
+        AssessmentEvidenceProjectionService(db).project_completed_run(run.id)
+        db.flush()
+    return run
+
+
+def test_superseded_run_excluded_from_coverage_and_history_preserved(
+    db: Session,
+) -> None:
+    """
+    Run #1 COMPLETED/CONTRADICTED followed by Run #2 COMPLETED/SUPPORTED:
+    coverage reflects only Run #2, historical records remain in DB, and
+    unrelated GitHub/resume evidence remains unaffected.
+    """
+    from app.models.assessment_attempt import AssessmentAttempt
+    from app.models.candidate_skill import CandidateSkill, CandidateSkillEvidence
+    from app.models.evaluation import CriterionDetermination, EvaluationRun
+    from app.models.evidence_item import EvidenceItem
+
+    user = create_test_user(db)
+    skill = create_test_skill(db, "Go")
+
+    # Project Run #1 (NOT_MET -> CONTRADICTED)
+    proj1, _ = _project_assessment_tasks(
+        db,
+        user=user,
+        tasks_spec=[(skill, CriterionDetermination.NOT_MET)],
+    )
+    attempt = db.get(AssessmentAttempt, proj1.attempt_id)
+    assert attempt is not None
+    run1_task_id = uuid.UUID(
+        db.get(EvidenceItem, proj1.projected_item_ids[0]).observed_data["task_id"]  # type: ignore[union-attr,index]
+    )
+
+    # Also attach unrelated GitHub evidence + supported claim for the same skill
+    gh_source = create_test_source(
+        db, user, source_type=EvidenceSourceType.GITHUB_REPOSITORY
+    )
+    gh_item = create_test_item(
+        db,
+        gh_source,
+        evidence_type=EvidenceType.REPOSITORY_METADATA,
+        observed_at=datetime.now(UTC),
+    )
+    claim = create_test_claim(
+        db, user, claim_text="Built Go services", origin=ClaimOrigin.USER_DECLARED
+    )
+    create_test_verification_result(
+        db, claim=claim, outcome=VerificationOutcome.SUPPORTED
+    )
+    cs = db.query(CandidateSkill).filter_by(user_id=user.id, skill_id=skill.id).one()
+    db.add(
+        CandidateSkillEvidence(candidate_skill_id=cs.id, evidence_item_id=gh_item.id)
+    )
+    db.add(
+        CandidateSkillEvidence(candidate_skill_id=cs.id, candidate_claim_id=claim.id)
+    )
+    db.flush()
+
+    # Project Run #2 (MET -> SUPPORTED) for the same attempt and task
+    _add_completed_run_for_attempt(
+        db,
+        attempt_id=attempt.id,
+        definition_id=attempt.assessment_definition_id,
+        task_id=run1_task_id,
+        run_number=2,
+        determination=CriterionDetermination.MET,
+    )
+    db.expire_all()
+
+    cov = CandidateSkillCoverageService(db).get_skill_coverage(user, cs.id)
+    assert cov.coverage_status == CandidateSkillCoverageStatus.ASSESSMENT_SUPPORTED
+    assert len(cov.assessment_outcomes) == 1
+    assert cov.assessment_outcomes[0].latest_outcome == VerificationOutcome.SUPPORTED
+    assert len(cov.claim_outcomes) == 1
+    assert any(i.evidence_item_id == gh_item.id for i in cov.active_evidence_items)
+
+    # Historical records remain preserved in DB
+    assert (
+        db.query(EvaluationRun).filter(EvaluationRun.attempt_id == attempt.id).count()
+        == 2
+    )
+    assert (
+        db.query(EvidenceItem)
+        .filter(EvidenceItem.evidence_source_id == proj1.evidence_source_id)
+        .count()
+        == 2
+    )
+
+
+def test_newer_incomplete_or_failed_run_does_not_suppress_completed_run(
+    db: Session,
+) -> None:
+    """Newer FAILED or AWAITING_MANUAL_REVIEW run must not suppress prior COMPLETED Run #1."""
+    from app.models.assessment_attempt import AssessmentAttempt
+    from app.models.candidate_skill import CandidateSkill
+    from app.models.evaluation import CriterionDetermination, EvaluationRunStatus
+    from app.models.evidence_item import EvidenceItem
+
+    user = create_test_user(db)
+    skill = create_test_skill(db, "Kotlin")
+
+    proj1, _ = _project_assessment_tasks(
+        db, user=user, tasks_spec=[(skill, CriterionDetermination.MET)]
+    )
+    attempt1 = db.get(AssessmentAttempt, proj1.attempt_id)
+    assert attempt1 is not None
+    task_id_1 = uuid.UUID(
+        db.get(EvidenceItem, proj1.projected_item_ids[0]).observed_data["task_id"]  # type: ignore[union-attr,index]
+    )
+    _add_completed_run_for_attempt(
+        db,
+        attempt_id=attempt1.id,
+        definition_id=attempt1.assessment_definition_id,
+        task_id=task_id_1,
+        run_number=2,
+        determination=CriterionDetermination.NOT_MET,
+        status=EvaluationRunStatus.FAILED,
+    )
+    _add_completed_run_for_attempt(
+        db,
+        attempt_id=attempt1.id,
+        definition_id=attempt1.assessment_definition_id,
+        task_id=task_id_1,
+        run_number=3,
+        determination=CriterionDetermination.NOT_MET,
+        status=EvaluationRunStatus.AWAITING_MANUAL_REVIEW,
+    )
+
+    cs = db.query(CandidateSkill).filter_by(user_id=user.id, skill_id=skill.id).one()
+    cov = CandidateSkillCoverageService(db).get_skill_coverage(user, cs.id)
+    assert cov.coverage_status == CandidateSkillCoverageStatus.ASSESSMENT_SUPPORTED
+    assert len(cov.assessment_outcomes) == 1
+    assert cov.assessment_outcomes[0].latest_outcome == VerificationOutcome.SUPPORTED
+
+
+@pytest.mark.parametrize(
+    "bad_status",
+    [
+        EvidenceSourceStatus.REVOKED,
+        EvidenceSourceStatus.INACCESSIBLE,
+        EvidenceSourceStatus.ERROR,
+        EvidenceSourceStatus.NOT_CHECKED,
+    ],
+)
+def test_non_available_assessment_sources_excluded_and_do_not_contaminate(
+    db: Session, bad_status: EvidenceSourceStatus
+) -> None:
+    """Non-AVAILABLE sources with historical CONTRADICTED/SUPPORTED do not affect active conclusions."""
+    from app.models.candidate_skill import CandidateSkill
+    from app.models.evaluation import CriterionDetermination
+    from app.models.evidence_source import EvidenceSource
+
+    user = create_test_user(db)
+    skill = create_test_skill(db, f"Elixir-{bad_status.value}")
+
+    proj_bad, _ = _project_assessment_tasks(
+        db, user=user, tasks_spec=[(skill, CriterionDetermination.NOT_MET)]
+    )
+    bad_source = db.get(EvidenceSource, proj_bad.evidence_source_id)
+    assert bad_source is not None
+    bad_source.access_status = bad_status
+    db.flush()
+
+    cs = db.query(CandidateSkill).filter_by(user_id=user.id, skill_id=skill.id).one()
+    cov_only_bad = CandidateSkillCoverageService(db).get_skill_coverage(user, cs.id)
+    assert (
+        cov_only_bad.coverage_status
+        == CandidateSkillCoverageStatus.EVIDENCE_UNAVAILABLE
+    )
+    assert cov_only_bad.assessment_outcomes == []
+
+    # Now add an AVAILABLE SUPPORTED assessment source for the same skill
+    _project_assessment_tasks(
+        db, user=user, tasks_spec=[(skill, CriterionDetermination.MET)]
+    )
+    db.expire(cs)
+    cov_mixed = CandidateSkillCoverageService(db).get_skill_coverage(user, cs.id)
+    assert (
+        cov_mixed.coverage_status == CandidateSkillCoverageStatus.ASSESSMENT_SUPPORTED
+    )
+    assert len(cov_mixed.assessment_outcomes) == 1
+    assert (
+        cov_mixed.assessment_outcomes[0].latest_outcome == VerificationOutcome.SUPPORTED
+    )
+
+
+def test_multiple_tasks_in_attempt_preserve_distinct_task_scopes(db: Session) -> None:
+    """
+    Multiple tasks in one attempt for the same skill: selecting latest completed run
+    is scoped per (attempt_id, task_id) and preserves both tasks' outcomes without collapsing them.
+    """
+    from app.models.assessment_attempt import AssessmentAttempt
+    from app.models.candidate_skill import CandidateSkill
+    from app.models.evaluation import (
+        CriterionDetermination,
+        CriterionEvaluation,
+        EvaluationRun,
+        EvaluationRunStatus,
+        ParticipationStatus,
+        TaskEvaluation,
+    )
+    from app.models.evaluation_rubric import EvaluationMode
+    from app.models.evidence_item import EvidenceItem
+    from app.services.assessment_evidence_projection_service import (
+        AssessmentEvidenceProjectionService,
+    )
+
+    user = create_test_user(db)
+    skill = create_test_skill(db, "TypeScript-MultiTask")
+
+    proj1, _ = _project_assessment_tasks(
+        db,
+        user=user,
+        tasks_spec=[
+            (skill, CriterionDetermination.NOT_MET),
+            (skill, CriterionDetermination.NOT_MET),
+        ],
+    )
+    attempt = db.get(AssessmentAttempt, proj1.attempt_id)
+    assert attempt is not None
+    task_ids = [
+        uuid.UUID(db.get(EvidenceItem, iid).observed_data["task_id"])  # type: ignore[union-attr,index]
+        for iid in proj1.projected_item_ids
+    ]
+    assert len(task_ids) == 2
+
+    # Run #2 completes with Task 1 = MET, Task 2 = NOT_MET
+    run2 = EvaluationRun(
+        attempt_id=attempt.id,
+        assessment_definition_id=attempt.assessment_definition_id,
+        run_number=2,
+        status=EvaluationRunStatus.COMPLETED,
+        evaluator_name="standard_assessment_evaluator",
+        evaluator_version="v1.0.0",
+        schema_version=1,
+        rubric_snapshot_hash="mt-r2",
+        submission_snapshot_hash="mt-s2",
+        completed_at=datetime.now(UTC),
+    )
+    db.add(run2)
+    db.flush()
+
+    criteria = [{"id": "c1", "name": "C1", "description": "D"}]
+    for tid, det in zip(
+        task_ids,
+        [CriterionDetermination.MET, CriterionDetermination.NOT_MET],
+        strict=True,
+    ):
+        te = TaskEvaluation(
+            evaluation_run_id=run2.id,
+            attempt_id=attempt.id,
+            task_id=tid,
+            assessment_definition_id=attempt.assessment_definition_id,
+            participation_status=ParticipationStatus.ATTEMPTED,
+            evaluation_mode=EvaluationMode.AUTOMATED,
+            is_automated_complete=True,
+            is_manual_complete=True,
+            task_payload_snapshot={},
+            rubric_criteria_snapshot=criteria,
+            rubric_metadata_snapshot={},
+            submission_payload_snapshot={"selected_option_ids": ["o1"]},
+            evaluator_version="v1.0.0",
+            schema_version=1,
+        )
+        db.add(te)
+        db.flush()
+        db.add(
+            CriterionEvaluation(
+                task_evaluation_id=te.id,
+                criterion_id="c1",
+                determination=det,
+                rationale="Multi-task run 2",
+                is_final=True,
+            )
+        )
+    db.flush()
+    AssessmentEvidenceProjectionService(db).project_completed_run(run2.id)
+    db.flush()
+    db.expire_all()
+
+    cs = db.query(CandidateSkill).filter_by(user_id=user.id, skill_id=skill.id).one()
+    cov = CandidateSkillCoverageService(db).get_skill_coverage(user, cs.id)
+
+    assert cov.coverage_status == CandidateSkillCoverageStatus.MIXED_VERIFICATION
+    assert len(cov.assessment_outcomes) == 2

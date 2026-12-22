@@ -998,3 +998,227 @@ def test_overview_integrates_projected_assessment_outcomes_and_sanitizes_uri(
     }
     assert gap_by_skill["Python"].gap_status == GapAnalysisStatus.SUPPORTED_EVIDENCE
     assert gap_by_skill["SQL"].gap_status == GapAnalysisStatus.CONTRADICTED_VERIFICATION
+
+
+def test_intelligence_overview_reflects_latest_completed_run_and_source_availability(
+    db: Session,
+) -> None:
+    """
+    Verifies CandidateIntelligenceService overview:
+    - Superseded Run #1 (NOT_MET) is replaced by Run #2 (MET) for Python.
+    - REVOKED assessment source for SQL yields EVIDENCE_UNAVAILABLE / UNAVAILABLE_EVIDENCE
+      rather than CONTRADICTED_VERIFICATION.
+    """
+    from app.models.assessment_attempt import AssessmentAttempt, AttemptStatus
+    from app.models.assessment_definition import (
+        AssessmentDefinition,
+        AssessmentDifficulty,
+        AssessmentStatus,
+        AssessmentType,
+    )
+    from app.models.assessment_task import AssessmentTask, TaskType
+    from app.models.competency import Competency, CompetencyDimension
+    from app.models.evaluation import (
+        CriterionDetermination,
+        CriterionEvaluation,
+        EvaluationRun,
+        EvaluationRunStatus,
+        ParticipationStatus,
+        TaskEvaluation,
+    )
+    from app.models.evaluation_rubric import EvaluationMode, EvaluationRubric
+    from app.schemas.candidate_skill_coverage import CandidateSkillCoverageStatus
+    from app.schemas.role_gap_analysis import GapAnalysisStatus
+    from app.services.assessment_evidence_projection_service import (
+        AssessmentEvidenceProjectionService,
+    )
+
+    user = create_user(db, prefix="intel_scope")
+    profile = create_profile(db, user)
+    target = create_target(db, profile)
+    skill_py = create_skill(db, "Python")
+    skill_sql = create_skill(db, "SQL")
+    create_requirement(db, target, "Python", skill=skill_py)
+    create_requirement(db, target, "SQL", skill=skill_sql)
+
+    definition = AssessmentDefinition(
+        identifier=f"intel-scope-{uuid.uuid4().hex[:6]}",
+        version=1,
+        title="Intel Scope",
+        description="Scope test",
+        assessment_type=AssessmentType.CONCEPTUAL_KNOWLEDGE,
+        difficulty=AssessmentDifficulty.BEGINNER,
+        status=AssessmentStatus.PUBLISHED,
+    )
+    db.add(definition)
+    db.flush()
+
+    def _make_task(sk: Skill, idx: int) -> AssessmentTask:
+        comp = Competency(
+            identifier=f"intel-sc-comp-{idx}-{uuid.uuid4().hex[:4]}",
+            name=f"Comp {idx}",
+            description="D",
+            dimension=CompetencyDimension.KNOWLEDGE,
+            skill_id=sk.id,
+        )
+        db.add(comp)
+        db.flush()
+        task = AssessmentTask(
+            assessment_definition_id=definition.id,
+            competency_id=comp.id,
+            identifier=f"intel-sc-t-{idx}",
+            order_index=idx,
+            task_type=TaskType.MULTIPLE_CHOICE,
+            title=f"T {idx}",
+            prompt="P",
+            payload={},
+            task_metadata={},
+        )
+        db.add(task)
+        db.flush()
+        db.add(
+            EvaluationRubric(
+                task_id=task.id,
+                evaluation_mode=EvaluationMode.AUTOMATED,
+                criteria=[{"id": "c1", "name": "C1", "description": "D"}],
+                rubric_metadata={},
+            )
+        )
+        db.flush()
+        return task
+
+    task_py = _make_task(skill_py, 0)
+    task_sql = _make_task(skill_sql, 1)
+
+    # Attempt 1 (Python): Run #1 NOT_MET, then Run #2 MET
+    att_py = AssessmentAttempt(
+        user_id=user.id,
+        assessment_definition_id=definition.id,
+        status=AttemptStatus.EVALUATED,
+        attempt_number=1,
+    )
+    db.add(att_py)
+    db.flush()
+    for run_no, det in [
+        (1, CriterionDetermination.NOT_MET),
+        (2, CriterionDetermination.MET),
+    ]:
+        r = EvaluationRun(
+            attempt_id=att_py.id,
+            assessment_definition_id=definition.id,
+            run_number=run_no,
+            status=EvaluationRunStatus.COMPLETED,
+            evaluator_name="standard_assessment_evaluator",
+            evaluator_version="v1.0.0",
+            schema_version=1,
+            rubric_snapshot_hash=f"r-{run_no}",
+            submission_snapshot_hash=f"s-{run_no}",
+            completed_at=datetime.now(UTC),
+        )
+        db.add(r)
+        db.flush()
+        te = TaskEvaluation(
+            evaluation_run_id=r.id,
+            attempt_id=att_py.id,
+            task_id=task_py.id,
+            assessment_definition_id=definition.id,
+            participation_status=ParticipationStatus.ATTEMPTED,
+            evaluation_mode=EvaluationMode.AUTOMATED,
+            is_automated_complete=True,
+            is_manual_complete=True,
+            task_payload_snapshot={},
+            rubric_criteria_snapshot=[{"id": "c1", "name": "C1", "description": "D"}],
+            rubric_metadata_snapshot={},
+            submission_payload_snapshot={"selected_option_ids": ["o1"]},
+            evaluator_version="v1.0.0",
+            schema_version=1,
+        )
+        db.add(te)
+        db.flush()
+        db.add(
+            CriterionEvaluation(
+                task_evaluation_id=te.id,
+                criterion_id="c1",
+                determination=det,
+                rationale="R",
+                is_final=True,
+            )
+        )
+        db.flush()
+        AssessmentEvidenceProjectionService(db).project_completed_run(r.id)
+        db.flush()
+
+    # Attempt 2 (SQL): NOT_MET, then source REVOKED
+    att_sql = AssessmentAttempt(
+        user_id=user.id,
+        assessment_definition_id=definition.id,
+        status=AttemptStatus.EVALUATED,
+        attempt_number=2,
+    )
+    db.add(att_sql)
+    db.flush()
+    r_sql = EvaluationRun(
+        attempt_id=att_sql.id,
+        assessment_definition_id=definition.id,
+        run_number=1,
+        status=EvaluationRunStatus.COMPLETED,
+        evaluator_name="standard_assessment_evaluator",
+        evaluator_version="v1.0.0",
+        schema_version=1,
+        rubric_snapshot_hash="r-sql",
+        submission_snapshot_hash="s-sql",
+        completed_at=datetime.now(UTC),
+    )
+    db.add(r_sql)
+    db.flush()
+    te_sql = TaskEvaluation(
+        evaluation_run_id=r_sql.id,
+        attempt_id=att_sql.id,
+        task_id=task_sql.id,
+        assessment_definition_id=definition.id,
+        participation_status=ParticipationStatus.ATTEMPTED,
+        evaluation_mode=EvaluationMode.AUTOMATED,
+        is_automated_complete=True,
+        is_manual_complete=True,
+        task_payload_snapshot={},
+        rubric_criteria_snapshot=[{"id": "c1", "name": "C1", "description": "D"}],
+        rubric_metadata_snapshot={},
+        submission_payload_snapshot={"selected_option_ids": ["o1"]},
+        evaluator_version="v1.0.0",
+        schema_version=1,
+    )
+    db.add(te_sql)
+    db.flush()
+    db.add(
+        CriterionEvaluation(
+            task_evaluation_id=te_sql.id,
+            criterion_id="c1",
+            determination=CriterionDetermination.NOT_MET,
+            rationale="R",
+            is_final=True,
+        )
+    )
+    db.flush()
+    proj_sql = AssessmentEvidenceProjectionService(db).project_completed_run(r_sql.id)
+    sql_src = db.get(EvidenceSource, proj_sql.evidence_source_id)
+    assert sql_src is not None
+    sql_src.access_status = EvidenceSourceStatus.REVOKED
+    db.flush()
+
+    overview = CandidateIntelligenceService(db).get_intelligence_overview(user)
+    cov_by_skill = {s.canonical_name: s for s in overview.skill_coverage.skills_preview}
+    assert (
+        cov_by_skill["Python"].coverage_status
+        == CandidateSkillCoverageStatus.ASSESSMENT_SUPPORTED
+    )
+    assert (
+        cov_by_skill["SQL"].coverage_status
+        == CandidateSkillCoverageStatus.EVIDENCE_UNAVAILABLE
+    )
+
+    assert overview.target_alignment is not None
+    gap_by_skill = {
+        r.canonical_skill_name: r for r in overview.target_alignment.requirements
+    }
+    assert gap_by_skill["Python"].gap_status == GapAnalysisStatus.SUPPORTED_EVIDENCE
+    assert gap_by_skill["SQL"].gap_status == GapAnalysisStatus.UNAVAILABLE_EVIDENCE

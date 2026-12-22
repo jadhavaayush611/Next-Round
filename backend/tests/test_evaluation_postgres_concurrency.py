@@ -438,14 +438,16 @@ def test_postgres_atomic_persistence_rollback_on_failure(
             rationale="   ",  # Invalid blank rationale
         )
 
-        success = run_repo.persist_evaluation_results(
-            run_id=run.id,
-            lease_token=token,
-            task_evaluations=[(task_eval, [crit_1, crit_2])],
-            final_status=EvaluationRunStatus.COMPLETED,
-        )
-        session.commit()
-        assert success is False
+        from sqlalchemy.exc import IntegrityError
+
+        with pytest.raises(IntegrityError):
+            run_repo.persist_evaluation_results(
+                run_id=run.id,
+                lease_token=token,
+                task_evaluations=[(task_eval, [crit_1, crit_2])],
+                final_status=EvaluationRunStatus.COMPLETED,
+            )
+        session.rollback()
 
         # Verify parent remains in RUNNING status and lease token is intact
         refreshed = run_repo.get_by_id(run.id)
@@ -2554,4 +2556,795 @@ def test_postgres_worker_lease_race_projects_exactly_once(
             .filter(VerificationResult.evidence_source_id == source.id)
             .count()
             == 1
+        )
+
+
+@pytest.mark.postgres
+def test_postgres_submission_racing_with_finalization(
+    postgres_session_factory: sessionmaker[Session],
+) -> None:
+    """
+    Verifies on live PostgreSQL that save_task_submission racing with submit_attempt
+    never writes a new TaskSubmission revision after attempt finalization (SUBMITTED).
+    """
+    from app.models.task_submission import TaskSubmission
+    from app.services.assessment_attempt_service import (
+        AssessmentAttemptService,
+        AttemptStateError,
+    )
+
+    with postgres_session_factory() as setup_s:
+        uid = uuid.uuid4().hex[:6]
+        user = User(
+            email=f"pg_race_sub_{uid}@nextround.in",
+            name="PG Race Sub",
+            hashed_password="pwd",
+            username=f"pg_race_sub_{uid}",
+        )
+        setup_s.add(user)
+        setup_s.flush()
+
+        definition = AssessmentDefinition(
+            identifier=f"pg-race-sub-{uid}",
+            version=1,
+            title="PG Race Sub",
+            description="Desc",
+            assessment_type=AssessmentType.PRACTICAL_CODING,
+            difficulty=AssessmentDifficulty.INTERMEDIATE,
+            status=AssessmentStatus.PUBLISHED,
+        )
+        setup_s.add(definition)
+        setup_s.flush()
+
+        task = AssessmentTask(
+            assessment_definition_id=definition.id,
+            identifier="t1",
+            order_index=0,
+            task_type=TaskType.FREE_RESPONSE,
+            title="T1",
+            prompt="P1",
+            payload={},
+            task_metadata={},
+        )
+        setup_s.add(task)
+        setup_s.flush()
+        setup_s.add(
+            EvaluationRubric(
+                task_id=task.id,
+                evaluation_mode=EvaluationMode.RUBRIC_MANUAL,
+                criteria=[{"criterion_id": "c1", "name": "C1", "description": "D"}],
+                rubric_metadata={},
+            )
+        )
+        setup_s.commit()
+        user_id, def_id, task_id = user.id, definition.id, task.id
+
+    with postgres_session_factory() as init_s:
+        svc = AssessmentAttemptService(init_s)
+        att = svc.initialize_attempt(user_id, def_id)
+        svc.start_attempt(att.id, user_id)
+        attempt_id = att.id
+
+    barrier = threading.Barrier(2)
+    save_errors: list[Exception] = []
+
+    def _save() -> None:
+        try:
+            with postgres_session_factory() as s:
+                svc = AssessmentAttemptService(s)
+                barrier.wait(timeout=5)
+                svc.save_task_submission(
+                    attempt_id=attempt_id,
+                    task_id=task_id,
+                    user_id=user_id,
+                    submission_payload={"response_text": "Racing payload"},
+                    expected_revision=1,
+                )
+        except Exception as exc:
+            save_errors.append(exc)
+
+    def _submit() -> None:
+        with postgres_session_factory() as s:
+            svc = AssessmentAttemptService(s)
+            barrier.wait(timeout=5)
+            svc.submit_attempt(attempt_id, user_id)
+
+    t_save = threading.Thread(target=_save)
+    t_sub = threading.Thread(target=_submit)
+    t_save.start()
+    t_sub.start()
+    t_save.join(timeout=15)
+    t_sub.join(timeout=15)
+
+    assert not t_save.is_alive() and not t_sub.is_alive()
+    if save_errors:
+        assert len(save_errors) == 1
+        assert isinstance(save_errors[0], AttemptStateError)
+
+    with postgres_session_factory() as check_s:
+        final_att = check_s.get(AssessmentAttempt, attempt_id)
+        final_sub = (
+            check_s.query(TaskSubmission)
+            .filter(
+                TaskSubmission.attempt_id == attempt_id,
+                TaskSubmission.task_id == task_id,
+            )
+            .one()
+        )
+        assert final_att is not None and final_att.status == AttemptStatus.SUBMITTED
+        # If save lost the race, revision remains 1; if save won before submit, revision is 2
+        assert final_sub.revision in (1, 2)
+
+
+@pytest.mark.postgres
+def test_postgres_two_concurrent_submission_updates(
+    postgres_session_factory: sessionmaker[Session],
+) -> None:
+    """
+    Verifies on live PostgreSQL that two concurrent save_task_submission calls
+    with expected_revision=1 result in exactly one success (revision=2) and one
+    StaleRevisionError.
+    """
+    from app.models.task_submission import TaskSubmission
+    from app.services.assessment_attempt_service import (
+        AssessmentAttemptService,
+        StaleRevisionError,
+    )
+
+    with postgres_session_factory() as setup_s:
+        uid = uuid.uuid4().hex[:6]
+        user = User(
+            email=f"pg_conc_sub_{uid}@nextround.in",
+            name="PG Conc Sub",
+            hashed_password="pwd",
+            username=f"pg_conc_sub_{uid}",
+        )
+        setup_s.add(user)
+        setup_s.flush()
+
+        definition = AssessmentDefinition(
+            identifier=f"pg-conc-sub-{uid}",
+            version=1,
+            title="PG Conc Sub",
+            description="Desc",
+            assessment_type=AssessmentType.PRACTICAL_CODING,
+            difficulty=AssessmentDifficulty.INTERMEDIATE,
+            status=AssessmentStatus.PUBLISHED,
+        )
+        setup_s.add(definition)
+        setup_s.flush()
+
+        task = AssessmentTask(
+            assessment_definition_id=definition.id,
+            identifier="t1",
+            order_index=0,
+            task_type=TaskType.FREE_RESPONSE,
+            title="T1",
+            prompt="P1",
+            payload={},
+            task_metadata={},
+        )
+        setup_s.add(task)
+        setup_s.flush()
+        setup_s.add(
+            EvaluationRubric(
+                task_id=task.id,
+                evaluation_mode=EvaluationMode.RUBRIC_MANUAL,
+                criteria=[{"criterion_id": "c1", "name": "C1", "description": "D"}],
+                rubric_metadata={},
+            )
+        )
+        setup_s.commit()
+        user_id, def_id, task_id = user.id, definition.id, task.id
+
+    with postgres_session_factory() as init_s:
+        svc = AssessmentAttemptService(init_s)
+        att = svc.initialize_attempt(user_id, def_id)
+        svc.start_attempt(att.id, user_id)
+        attempt_id = att.id
+
+    barrier = threading.Barrier(2)
+    successes: list[int] = []
+    errors: list[Exception] = []
+
+    def _save(text_val: str) -> None:
+        try:
+            with postgres_session_factory() as s:
+                svc = AssessmentAttemptService(s)
+                barrier.wait(timeout=5)
+                sub = svc.save_task_submission(
+                    attempt_id=attempt_id,
+                    task_id=task_id,
+                    user_id=user_id,
+                    submission_payload={"response_text": text_val},
+                    expected_revision=1,
+                )
+                successes.append(sub.revision)
+        except Exception as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_save, args=("First",))
+    t2 = threading.Thread(target=_save, args=("Second",))
+    t1.start()
+    t2.start()
+    t1.join(timeout=15)
+    t2.join(timeout=15)
+
+    assert successes == [2], f"Expected [2], got {successes} with errors={errors}"
+    assert len(errors) == 1
+    assert isinstance(errors[0], StaleRevisionError)
+
+    with postgres_session_factory() as check_s:
+        final_sub = (
+            check_s.query(TaskSubmission)
+            .filter(
+                TaskSubmission.attempt_id == attempt_id,
+                TaskSubmission.task_id == task_id,
+            )
+            .one()
+        )
+        assert final_sub.revision == 2
+
+
+@pytest.mark.postgres
+def test_postgres_expiry_after_lock_no_deadlock(
+    postgres_session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verifies on live PostgreSQL that when an attempt expires after acquiring the
+    FOR UPDATE lock in save_task_submission, _apply_expiration_after_lock releases
+    the lock cleanly without self-deadlock, persists EXPIRED, and raises AttemptExpiredError.
+    """
+    from app.services.assessment_attempt_service import (
+        AssessmentAttemptService,
+        AttemptExpiredError,
+    )
+
+    with postgres_session_factory() as setup_s:
+        uid = uuid.uuid4().hex[:6]
+        user = User(
+            email=f"pg_exp_lock_{uid}@nextround.in",
+            name="PG Exp Lock",
+            hashed_password="pwd",
+            username=f"pg_exp_lock_{uid}",
+        )
+        setup_s.add(user)
+        setup_s.flush()
+
+        definition = AssessmentDefinition(
+            identifier=f"pg-exp-lock-{uid}",
+            version=1,
+            title="PG Exp Lock",
+            description="Desc",
+            assessment_type=AssessmentType.PRACTICAL_CODING,
+            difficulty=AssessmentDifficulty.INTERMEDIATE,
+            duration_minutes=30,
+            status=AssessmentStatus.PUBLISHED,
+        )
+        setup_s.add(definition)
+        setup_s.flush()
+
+        task = AssessmentTask(
+            assessment_definition_id=definition.id,
+            identifier="t1",
+            order_index=0,
+            task_type=TaskType.FREE_RESPONSE,
+            title="T1",
+            prompt="P1",
+            payload={},
+            task_metadata={},
+        )
+        setup_s.add(task)
+        setup_s.flush()
+        setup_s.add(
+            EvaluationRubric(
+                task_id=task.id,
+                evaluation_mode=EvaluationMode.RUBRIC_MANUAL,
+                criteria=[{"criterion_id": "c1", "name": "C1", "description": "D"}],
+                rubric_metadata={},
+            )
+        )
+        setup_s.commit()
+        user_id, def_id, task_id = user.id, definition.id, task.id
+
+    with postgres_session_factory() as init_s:
+        svc = AssessmentAttemptService(init_s)
+        att = svc.initialize_attempt(user_id, def_id)
+        svc.start_attempt(att.id, user_id)
+        attempt_id = att.id
+
+    calls = 0
+
+    def _flip_expired(
+        self: AssessmentAttemptService,
+        att: AssessmentAttempt,
+        now: datetime | None = None,
+    ) -> bool:
+        nonlocal calls
+        calls += 1
+        return calls >= 2
+
+    monkeypatch.setattr(AssessmentAttemptService, "_is_expired", _flip_expired)
+
+    with postgres_session_factory() as s:
+        svc = AssessmentAttemptService(s)
+        with pytest.raises(AttemptExpiredError):
+            svc.save_task_submission(
+                attempt_id=attempt_id,
+                task_id=task_id,
+                user_id=user_id,
+                submission_payload={"response_text": "Expired after lock"},
+                expected_revision=1,
+            )
+
+    with postgres_session_factory() as check_s:
+        final_att = check_s.get(AssessmentAttempt, attempt_id)
+        assert final_att is not None and final_att.status == AttemptStatus.EXPIRED
+
+
+@pytest.mark.postgres
+def test_postgres_read_only_select_then_post_lock_expiry_no_deadlock_all_ops(
+    postgres_session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verifies on live PostgreSQL that a prior read-only SELECT (simulating get_current_user)
+    followed by post-lock expiry in save_task_submission, submit_attempt, and abandon_attempt
+    releases the FOR UPDATE lock without deadlocking and persists EXPIRED.
+    """
+    from app.services.assessment_attempt_service import (
+        AssessmentAttemptService,
+        AttemptExpiredError,
+    )
+
+    with postgres_session_factory() as setup_s:
+        uid = uuid.uuid4().hex[:6]
+        user = User(
+            email=f"pg_exp_all_{uid}@nextround.in",
+            name="PG Exp All",
+            hashed_password="pwd",
+            username=f"pg_exp_all_{uid}",
+        )
+        setup_s.add(user)
+        setup_s.flush()
+
+        definition = AssessmentDefinition(
+            identifier=f"pg-exp-all-{uid}",
+            version=1,
+            title="PG Exp All",
+            description="Desc",
+            assessment_type=AssessmentType.PRACTICAL_CODING,
+            difficulty=AssessmentDifficulty.INTERMEDIATE,
+            duration_minutes=30,
+            status=AssessmentStatus.PUBLISHED,
+        )
+        setup_s.add(definition)
+        setup_s.flush()
+
+        task = AssessmentTask(
+            assessment_definition_id=definition.id,
+            identifier="t1",
+            order_index=0,
+            task_type=TaskType.FREE_RESPONSE,
+            title="T1",
+            prompt="P1",
+            payload={},
+            task_metadata={},
+        )
+        setup_s.add(task)
+        setup_s.flush()
+        setup_s.add(
+            EvaluationRubric(
+                task_id=task.id,
+                evaluation_mode=EvaluationMode.RUBRIC_MANUAL,
+                criteria=[{"criterion_id": "c1", "name": "C1", "description": "D"}],
+                rubric_metadata={},
+            )
+        )
+        setup_s.commit()
+        user_id, def_id, task_id = user.id, definition.id, task.id
+
+    calls = 0
+
+    def _flip_expired(
+        self: AssessmentAttemptService,
+        att: AssessmentAttempt,
+        now: datetime | None = None,
+    ) -> bool:
+        nonlocal calls
+        calls += 1
+        return calls >= 2
+
+    monkeypatch.setattr(AssessmentAttemptService, "_is_expired", _flip_expired)
+
+    for op_name in ("save", "submit", "abandon"):
+        with postgres_session_factory() as init_s:
+            svc = AssessmentAttemptService(init_s)
+            att = svc.initialize_attempt(user_id, def_id)
+            svc.start_attempt(att.id, user_id)
+            attempt_id = att.id
+
+        calls = 0
+        with postgres_session_factory() as s:
+            # Simulate get_current_user read-only SELECT starting transaction
+            assert s.get(User, user_id) is not None
+            svc = AssessmentAttemptService(s)
+            with pytest.raises(AttemptExpiredError):
+                if op_name == "save":
+                    svc.save_task_submission(
+                        attempt_id=attempt_id,
+                        task_id=task_id,
+                        user_id=user_id,
+                        submission_payload={"response_text": "Late"},
+                        expected_revision=1,
+                    )
+                elif op_name == "submit":
+                    svc.submit_attempt(attempt_id, user_id)
+                else:
+                    svc.abandon_attempt(attempt_id, user_id)
+
+        with postgres_session_factory() as check_s:
+            persisted = check_s.get(AssessmentAttempt, attempt_id)
+            assert persisted is not None and persisted.status == AttemptStatus.EXPIRED
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("competing_op", ["submit", "abandon"])
+def test_postgres_concurrent_terminal_transition_versus_expiry(
+    postgres_session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+    competing_op: str,
+) -> None:
+    """
+    Races submit_attempt / abandon_attempt against save_task_submission with
+    post-lock expiry on live PostgreSQL. SUBMITTED and ABANDONED must never be
+    overwritten to EXPIRED.
+    """
+    from app.services.assessment_attempt_service import (
+        AssessmentAttemptService,
+        AttemptExpiredError,
+        AttemptStateError,
+    )
+
+    with postgres_session_factory() as setup_s:
+        uid = uuid.uuid4().hex[:6]
+        user = User(
+            email=f"pg_race_exp_{competing_op}_{uid}@nextround.in",
+            name="PG Race Exp",
+            hashed_password="pwd",
+            username=f"pg_race_exp_{competing_op}_{uid}",
+        )
+        setup_s.add(user)
+        setup_s.flush()
+
+        definition = AssessmentDefinition(
+            identifier=f"pg-race-exp-{competing_op}-{uid}",
+            version=1,
+            title="PG Race Exp",
+            description="Desc",
+            assessment_type=AssessmentType.PRACTICAL_CODING,
+            difficulty=AssessmentDifficulty.INTERMEDIATE,
+            duration_minutes=30,
+            status=AssessmentStatus.PUBLISHED,
+        )
+        setup_s.add(definition)
+        setup_s.flush()
+
+        task = AssessmentTask(
+            assessment_definition_id=definition.id,
+            identifier="t1",
+            order_index=0,
+            task_type=TaskType.FREE_RESPONSE,
+            title="T1",
+            prompt="P1",
+            payload={},
+            task_metadata={},
+        )
+        setup_s.add(task)
+        setup_s.flush()
+        setup_s.add(
+            EvaluationRubric(
+                task_id=task.id,
+                evaluation_mode=EvaluationMode.RUBRIC_MANUAL,
+                criteria=[{"criterion_id": "c1", "name": "C1", "description": "D"}],
+                rubric_metadata={},
+            )
+        )
+        setup_s.commit()
+        user_id, def_id, task_id = user.id, definition.id, task.id
+
+    with postgres_session_factory() as init_s:
+        svc = AssessmentAttemptService(init_s)
+        att = svc.initialize_attempt(user_id, def_id)
+        svc.start_attempt(att.id, user_id)
+        attempt_id = att.id
+
+    # Only save_task_submission flips to expired after lock; competing op sees non-expired
+    original_is_expired = AssessmentAttemptService._is_expired
+    save_calls: list[int] = [0]
+
+    def _selective_expired(
+        self: AssessmentAttemptService,
+        att: AssessmentAttempt,
+        now: datetime | None = None,
+    ) -> bool:
+        if threading.current_thread().name == "save-expiry-thread":
+            save_calls[0] += 1
+            return save_calls[0] >= 2
+        return original_is_expired(self, att, now=now)
+
+    monkeypatch.setattr(AssessmentAttemptService, "_is_expired", _selective_expired)
+
+    barrier = threading.Barrier(2)
+    save_errors: list[Exception] = []
+    competing_errors: list[Exception] = []
+
+    def _save() -> None:
+        try:
+            with postgres_session_factory() as s:
+                svc = AssessmentAttemptService(s)
+                barrier.wait(timeout=5)
+                svc.save_task_submission(
+                    attempt_id=attempt_id,
+                    task_id=task_id,
+                    user_id=user_id,
+                    submission_payload={"response_text": "Racing expiry"},
+                    expected_revision=1,
+                )
+        except Exception as exc:
+            save_errors.append(exc)
+
+    def _compete() -> None:
+        try:
+            with postgres_session_factory() as s:
+                svc = AssessmentAttemptService(s)
+                barrier.wait(timeout=5)
+                if competing_op == "submit":
+                    svc.submit_attempt(attempt_id, user_id)
+                else:
+                    svc.abandon_attempt(attempt_id, user_id)
+        except Exception as exc:
+            competing_errors.append(exc)
+
+    t_save = threading.Thread(target=_save, name="save-expiry-thread")
+    t_comp = threading.Thread(target=_compete, name="competing-thread")
+    t_save.start()
+    t_comp.start()
+    t_save.join(timeout=15)
+    t_comp.join(timeout=15)
+
+    assert not t_save.is_alive() and not t_comp.is_alive()
+    assert len(save_errors) == 1
+
+    expected_terminal = (
+        AttemptStatus.SUBMITTED if competing_op == "submit" else AttemptStatus.ABANDONED
+    )
+    with postgres_session_factory() as check_s:
+        final_att = check_s.get(AssessmentAttempt, attempt_id)
+        assert final_att is not None
+        if isinstance(save_errors[0], AttemptStateError):
+            # Competing op won: SUBMITTED/ABANDONED must NOT be overwritten to EXPIRED
+            assert final_att.status == expected_terminal
+            assert competing_errors == []
+        else:
+            # Expiry won: EXPIRED persisted, competing op saw EXPIRED
+            assert isinstance(save_errors[0], AttemptExpiredError)
+            assert final_att.status == AttemptStatus.EXPIRED
+            assert len(competing_errors) == 1
+            assert isinstance(
+                competing_errors[0], (AttemptExpiredError, AttemptStateError)
+            )
+
+
+@pytest.mark.postgres
+def test_postgres_concurrent_reaper_and_reclaim_race(
+    postgres_session_factory: sessionmaker[Session],
+) -> None:
+    """
+    Verifies on live PostgreSQL that multiple workers invoking reap_stale_runs_once()
+    concurrently alongside poll_and_claim_next_run() reap exhausted runs exactly once
+    (FAILED, attempt SUBMITTED) without touching reclaimable under-limit runs.
+    """
+    from app.workers.worker import EvaluationWorker
+
+    with postgres_session_factory() as s:
+        _, definition, _, att_exhausted, _ = _create_test_context(s)
+        repo = EvaluationRunRepository(s)
+        now = datetime.now(UTC)
+        att_exhausted.status = AttemptStatus.EVALUATING
+        run_exhausted = EvaluationRun(
+            attempt_id=att_exhausted.id,
+            assessment_definition_id=definition.id,
+            run_number=1,
+            status=EvaluationRunStatus.RUNNING,
+            evaluator_name="standard_assessment_evaluator",
+            evaluator_version="v1.0.0",
+            schema_version=1,
+            rubric_snapshot_hash="pg-reap-r1",
+            submission_snapshot_hash="pg-reap-s1",
+            lease_token=uuid.uuid4(),
+            lease_expires_at=now - timedelta(seconds=30),
+            delivery_attempts=3,
+            max_delivery_attempts=3,
+            worker_id="dead-pg-worker",
+        )
+        repo.create_run(run_exhausted)
+        s.commit()
+        exhausted_run_id = run_exhausted.id
+        exhausted_att_id = att_exhausted.id
+
+    barrier = threading.Barrier(3)
+    reaped_counts: list[int] = []
+    claimed_ids: list[uuid.UUID] = []
+
+    def _reap(idx: int) -> None:
+        w = EvaluationWorker(
+            session_factory=postgres_session_factory,
+            worker_id=f"pg-reaper-{idx}",
+            enabled=True,
+        )
+        barrier.wait(timeout=5)
+        reaped_counts.append(w.reap_stale_runs_once())
+
+    def _claim() -> None:
+        barrier.wait(timeout=5)
+        with postgres_session_factory() as cs:
+            crepo = EvaluationRunRepository(cs)
+            claimed, _ = crepo.poll_and_claim_next_run("pg-claimer", 60)
+            if claimed is not None:
+                claimed_ids.append(claimed.id)
+            cs.commit()
+
+    threads = [
+        threading.Thread(target=_reap, args=(1,)),
+        threading.Thread(target=_reap, args=(2,)),
+        threading.Thread(target=_claim),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15)
+
+    assert sum(reaped_counts) == 1
+    assert exhausted_run_id not in claimed_ids
+
+    with postgres_session_factory() as check_s:
+        final_run = check_s.get(EvaluationRun, exhausted_run_id)
+        final_att = check_s.get(AssessmentAttempt, exhausted_att_id)
+        assert final_run is not None and final_run.status == EvaluationRunStatus.FAILED
+        assert final_att is not None and final_att.status == AttemptStatus.SUBMITTED
+
+
+@pytest.mark.postgres
+def test_postgres_lease_loss_versus_projection_failure_recovery(
+    postgres_session_factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verifies on live PostgreSQL:
+    - Stale lease token returns False without overwriting active worker's RUNNING run.
+    - Genuine AssessmentProjectionError rolls back partial writes and marks run FAILED.
+    """
+    from app.services.assessment_evidence_projection_service import (
+        AssessmentEvidenceProjectionService,
+        AssessmentProjectionError,
+    )
+    from app.workers.evaluator import ClaimedRunContext, EvaluationResult
+    from app.workers.worker import EvaluationWorker
+
+    with postgres_session_factory() as s:
+        _, definition, task, attempt, _ = _create_test_context(s)
+        repo = EvaluationRunRepository(s)
+        run = EvaluationRun(
+            attempt_id=attempt.id,
+            assessment_definition_id=definition.id,
+            run_number=1,
+            status=EvaluationRunStatus.PENDING,
+            evaluator_name="standard_assessment_evaluator",
+            evaluator_version="v1.0.0",
+            schema_version=1,
+            rubric_snapshot_hash="pg-proj-r1",
+            submission_snapshot_hash="pg-proj-s1",
+            delivery_attempts=0,
+            max_delivery_attempts=3,
+        )
+        repo.create_run(run)
+        s.commit()
+
+        claimed, fresh_tok = repo.claim_run_for_worker(run.id, "pg-fresh-worker", 60)
+        assert claimed is not None and fresh_tok is not None
+        attempt.status = AttemptStatus.EVALUATING
+        s.commit()
+        run_id = run.id
+        att_id = attempt.id
+        def_id = definition.id
+        task_id = task.id
+
+    worker = EvaluationWorker(
+        session_factory=postgres_session_factory,
+        worker_id="pg-persist-worker",
+        enabled=True,
+    )
+
+    def _make_eval_result() -> EvaluationResult:
+        te = TaskEvaluation(
+            evaluation_run_id=run_id,
+            attempt_id=att_id,
+            task_id=task_id,
+            assessment_definition_id=def_id,
+            participation_status=ParticipationStatus.ATTEMPTED,
+            evaluation_mode=EvaluationMode.AUTOMATED,
+            is_automated_complete=True,
+            is_manual_complete=True,
+            task_payload_snapshot={},
+            rubric_criteria_snapshot=[],
+            rubric_metadata_snapshot={},
+            submission_payload_snapshot={},
+            evaluator_version="v1.0.0",
+            schema_version=1,
+        )
+        return EvaluationResult(
+            task_evaluations=[(te, [])],
+            final_status=EvaluationRunStatus.COMPLETED,
+        )
+
+    # 1. Stale lease token -> ignored cleanly, run remains RUNNING under fresh_tok
+    stale_ctx = ClaimedRunContext(
+        run_id=run_id,
+        attempt_id=att_id,
+        assessment_definition_id=def_id,
+        run_number=1,
+        evaluator_name="standard_assessment_evaluator",
+        evaluator_version="v1.0.0",
+        schema_version=1,
+        rubric_snapshot_hash="pg-proj-r1",
+        submission_snapshot_hash="pg-proj-s1",
+        delivery_attempts=1,
+        max_delivery_attempts=3,
+        lease_token=uuid.uuid4(),
+        worker_id="pg-stale-worker",
+    )
+    worker._persist_results(stale_ctx, _make_eval_result())
+
+    with postgres_session_factory() as check_s:
+        r_mid = check_s.get(EvaluationRun, run_id)
+        assert r_mid is not None and r_mid.status == EvaluationRunStatus.RUNNING
+        assert r_mid.lease_token == fresh_tok
+
+    # 2. Fresh lease token + AssessmentProjectionError -> rolled back & failed
+    fresh_ctx = ClaimedRunContext(
+        run_id=run_id,
+        attempt_id=att_id,
+        assessment_definition_id=def_id,
+        run_number=1,
+        evaluator_name="standard_assessment_evaluator",
+        evaluator_version="v1.0.0",
+        schema_version=1,
+        rubric_snapshot_hash="pg-proj-r1",
+        submission_snapshot_hash="pg-proj-s1",
+        delivery_attempts=1,
+        max_delivery_attempts=3,
+        lease_token=fresh_tok,
+        worker_id="pg-fresh-worker",
+    )
+
+    def _raise_proj(
+        self: AssessmentEvidenceProjectionService, evaluation_run_id: uuid.UUID
+    ) -> Any:
+        raise AssessmentProjectionError("pg deterministic projection failure")
+
+    monkeypatch.setattr(
+        AssessmentEvidenceProjectionService, "project_completed_run", _raise_proj
+    )
+    worker._persist_results(fresh_ctx, _make_eval_result())
+
+    with postgres_session_factory() as check_s:
+        r_end = check_s.get(EvaluationRun, run_id)
+        a_end = check_s.get(AssessmentAttempt, att_id)
+        assert r_end is not None and r_end.status == EvaluationRunStatus.FAILED
+        assert a_end is not None and a_end.status == AttemptStatus.SUBMITTED
+        assert (
+            check_s.query(TaskEvaluation).filter_by(evaluation_run_id=run_id).count()
+            == 0
         )

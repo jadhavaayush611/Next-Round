@@ -1809,14 +1809,16 @@ def test_evaluation_run_atomic_persistence_rollback_on_child_insert_failure(
         rationale="   ",  # Invalid blank rationale
     )
 
-    # Persistence must fail during child insert flush
-    success = run_repo.persist_evaluation_results(
-        run_id=run.id,
-        lease_token=valid_token,
-        task_evaluations=[(task_eval, [crit_1, crit_2])],
-        final_status=EvaluationRunStatus.COMPLETED,
-    )
-    assert success is False
+    # Persistence must fail during child insert flush and propagate IntegrityError
+    from sqlalchemy.exc import IntegrityError
+
+    with pytest.raises(IntegrityError):
+        run_repo.persist_evaluation_results(
+            run_id=run.id,
+            lease_token=valid_token,
+            task_evaluations=[(task_eval, [crit_1, crit_2])],
+            final_status=EvaluationRunStatus.COMPLETED,
+        )
 
     # Verify parent EvaluationRun was NOT completed and retains RUNNING status and lease token
     refreshed_run = run_repo.get_by_id(run.id)

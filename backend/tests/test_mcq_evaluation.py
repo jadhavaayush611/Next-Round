@@ -33,6 +33,10 @@ from app.repositories.evaluation import (
     TaskEvaluationRepository,
 )
 from app.services.assessment_attempt_service import AssessmentAttemptService
+from app.services.snapshot_hash import (
+    compute_rubric_snapshot_hash,
+    compute_submission_snapshot_hash,
+)
 from app.workers.evaluator import (
     ClaimedRunContext,
     EvaluatorFatalError,
@@ -589,6 +593,18 @@ def test_standard_evaluator_unsupported_task_type_fails_explicitly(db: Session) 
     )
     db.add(attempt)
     db.flush()
+    task.rubric = rubric
+
+    rubric_hash = compute_rubric_snapshot_hash(
+        assessment_definition_id=definition.id,
+        version=definition.version,
+        tasks=[task],
+    )
+    submission_hash = compute_submission_snapshot_hash(
+        attempt_id=attempt.id,
+        attempt_number=attempt.attempt_number,
+        submissions=[],
+    )
 
     session_factory = _get_session_factory(db)
     evaluator = StandardAssessmentEvaluator(session_factory=session_factory)
@@ -601,8 +617,8 @@ def test_standard_evaluator_unsupported_task_type_fails_explicitly(db: Session) 
         evaluator_name="standard_assessment_evaluator",
         evaluator_version="v1.0.0",
         schema_version=1,
-        rubric_snapshot_hash="hash_r",
-        submission_snapshot_hash="hash_s",
+        rubric_snapshot_hash=rubric_hash,
+        submission_snapshot_hash=submission_hash,
         delivery_attempts=0,
         max_delivery_attempts=3,
         lease_token=uuid.uuid4(),
@@ -1318,6 +1334,18 @@ def test_standard_evaluator_routes_manual_rubric_mode_to_manual_review(
     )
     db.add(attempt)
     db.commit()
+    task.rubric = rubric
+
+    rubric_hash = compute_rubric_snapshot_hash(
+        assessment_definition_id=definition.id,
+        version=definition.version,
+        tasks=[task],
+    )
+    submission_hash = compute_submission_snapshot_hash(
+        attempt_id=attempt.id,
+        attempt_number=attempt.attempt_number,
+        submissions=[],
+    )
 
     evaluator = StandardAssessmentEvaluator(session_factory=_get_session_factory(db))
     context = ClaimedRunContext(
@@ -1328,8 +1356,8 @@ def test_standard_evaluator_routes_manual_rubric_mode_to_manual_review(
         evaluator_name="standard_assessment_evaluator",
         evaluator_version="v1.0.0",
         schema_version=1,
-        rubric_snapshot_hash="hash_r",
-        submission_snapshot_hash="hash_s",
+        rubric_snapshot_hash=rubric_hash,
+        submission_snapshot_hash=submission_hash,
         delivery_attempts=1,
         max_delivery_attempts=3,
         lease_token=uuid.uuid4(),
@@ -1364,6 +1392,18 @@ def test_standard_evaluator_routes_semi_automated_rubric_mode_to_manual_review(
     )
     db.add(attempt)
     db.commit()
+    task.rubric = rubric
+
+    rubric_hash = compute_rubric_snapshot_hash(
+        assessment_definition_id=definition.id,
+        version=definition.version,
+        tasks=[task],
+    )
+    submission_hash = compute_submission_snapshot_hash(
+        attempt_id=attempt.id,
+        attempt_number=attempt.attempt_number,
+        submissions=[],
+    )
 
     evaluator = StandardAssessmentEvaluator(session_factory=_get_session_factory(db))
     context = ClaimedRunContext(
@@ -1374,8 +1414,8 @@ def test_standard_evaluator_routes_semi_automated_rubric_mode_to_manual_review(
         evaluator_name="standard_assessment_evaluator",
         evaluator_version="v1.0.0",
         schema_version=1,
-        rubric_snapshot_hash="hash_r",
-        submission_snapshot_hash="hash_s",
+        rubric_snapshot_hash=rubric_hash,
+        submission_snapshot_hash=submission_hash,
         delivery_attempts=1,
         max_delivery_attempts=3,
         lease_token=uuid.uuid4(),

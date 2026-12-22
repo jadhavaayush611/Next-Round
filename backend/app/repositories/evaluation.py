@@ -522,70 +522,73 @@ class EvaluationRunRepository(BaseRepository[EvaluationRun]):
            If fence validation, child insert, flush, or parent completion fails,
            the savepoint rolls back completely; zero partial changes persist.
         """
+        savepoint = self.db.begin_nested()
         try:
-            with self.db.begin_nested():
-                # 1. Validate fence and acquire exclusive lock on parent EvaluationRun first
-                lock_stmt = select(self.model.id, self.model.attempt_id).where(
-                    self.model.id == run_id,
-                    self.model.lease_token == lease_token,
-                    self.model.status == EvaluationRunStatus.RUNNING,
-                )
-                bind = self.db.get_bind()
-                if bind and bind.dialect.name == "postgresql":
-                    lock_stmt = lock_stmt.with_for_update()
+            # 1. Validate fence and acquire exclusive lock on parent EvaluationRun first
+            lock_stmt = select(self.model.id, self.model.attempt_id).where(
+                self.model.id == run_id,
+                self.model.lease_token == lease_token,
+                self.model.status == EvaluationRunStatus.RUNNING,
+            )
+            bind = self.db.get_bind()
+            if bind and bind.dialect.name == "postgresql":
+                lock_stmt = lock_stmt.with_for_update()
 
-                locked_row = self.db.execute(lock_stmt).first()
-                if not locked_row:
-                    return False
-                _locked_run_id, attempt_id = locked_row[0], locked_row[1]
+            locked_row = self.db.execute(lock_stmt).first()
+            if not locked_row:
+                savepoint.rollback()
+                return False
+            _locked_run_id, attempt_id = locked_row[0], locked_row[1]
 
-                # 2. Persist child records while holding the parent lock
-                for item in task_evaluations:
-                    if isinstance(item, tuple):
-                        task_eval, crit_evals = item
-                        task_eval.evaluation_run_id = run_id
-                        self.db.add(task_eval)
-                        self.db.flush()
-                        for crit in crit_evals:
-                            crit.task_evaluation_id = task_eval.id
-                            self.db.add(crit)
-                    else:
-                        item.evaluation_run_id = run_id
-                        self.db.add(item)
-                self.db.flush()
-
-                # 3. Complete the parent under the same fence
-                fenced_ok = self.complete_run(run_id, lease_token, status=final_status)
-                if not fenced_ok:
-                    raise ValueError(
-                        f"Worker lease fence validation failed during completion for run '{run_id}'."
-                    )
-
-                # 4. Synchronize parent AssessmentAttempt status
-                now = datetime.now(UTC)
-                if final_status == EvaluationRunStatus.COMPLETED:
-                    new_attempt_status = AttemptStatus.EVALUATED
-                elif final_status == EvaluationRunStatus.AWAITING_MANUAL_REVIEW:
-                    new_attempt_status = AttemptStatus.MANUAL_REVIEW_PENDING
+            # 2. Persist child records while holding the parent lock
+            for item in task_evaluations:
+                if isinstance(item, tuple):
+                    task_eval, crit_evals = item
+                    task_eval.evaluation_run_id = run_id
+                    self.db.add(task_eval)
+                    self.db.flush()
+                    for crit in crit_evals:
+                        crit.task_evaluation_id = task_eval.id
+                        self.db.add(crit)
                 else:
-                    new_attempt_status = None
-
-                if new_attempt_status is not None:
-                    self.db.execute(
-                        update(AssessmentAttempt)
-                        .where(
-                            AssessmentAttempt.id == attempt_id,
-                            AssessmentAttempt.status.in_(
-                                [AttemptStatus.SUBMITTED, AttemptStatus.EVALUATING]
-                            ),
-                        )
-                        .values(status=new_attempt_status, updated_at=now)
-                    )
-
+                    item.evaluation_run_id = run_id
+                    self.db.add(item)
             self.db.flush()
-            return True
+
+            # 3. Complete the parent under the same fence
+            fenced_ok = self.complete_run(run_id, lease_token, status=final_status)
+            if not fenced_ok:
+                savepoint.rollback()
+                return False
+
+            # 4. Synchronize parent AssessmentAttempt status
+            now = datetime.now(UTC)
+            if final_status == EvaluationRunStatus.COMPLETED:
+                new_attempt_status = AttemptStatus.EVALUATED
+            elif final_status == EvaluationRunStatus.AWAITING_MANUAL_REVIEW:
+                new_attempt_status = AttemptStatus.MANUAL_REVIEW_PENDING
+            else:
+                new_attempt_status = None
+
+            if new_attempt_status is not None:
+                self.db.execute(
+                    update(AssessmentAttempt)
+                    .where(
+                        AssessmentAttempt.id == attempt_id,
+                        AssessmentAttempt.status.in_(
+                            [AttemptStatus.SUBMITTED, AttemptStatus.EVALUATING]
+                        ),
+                    )
+                    .values(status=new_attempt_status, updated_at=now)
+                )
+
+            savepoint.commit()
         except Exception:
-            return False
+            savepoint.rollback()
+            raise
+
+        self.db.flush()
+        return True
 
 
 class TaskEvaluationRepository(BaseRepository[TaskEvaluation]):

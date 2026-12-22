@@ -1,5 +1,3 @@
-import hashlib
-import json
 import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
@@ -39,6 +37,10 @@ from app.schemas.task_submission import (
     MAX_SUBMISSION_PAYLOAD_BYTES,
     calculate_payload_bytes,
     validate_submission_payload,
+)
+from app.services.snapshot_hash import (
+    compute_rubric_snapshot_hash,
+    compute_submission_snapshot_hash,
 )
 
 # ==============================================================================
@@ -282,6 +284,35 @@ class AssessmentAttemptService:
 
         return attempt
 
+    def _apply_expiration_after_lock(
+        self, attempt: AssessmentAttempt
+    ) -> AssessmentAttempt:
+        """
+        Safely transitions an expired attempt after self.db has acquired a FOR UPDATE lock.
+
+        Transaction-ownership invariant:
+        - AssessmentAttemptService lifecycle methods own self.db's transaction.
+        - No unrelated pending ORM or Core SQL writes may exist in self.db prior to
+          calling lifecycle operations (read-only SELECTs such as get_current_user
+          are permitted).
+        - Detected unrelated ORM pending writes (dirty/new/deleted) are rejected
+          explicitly without committing or discarding them.
+        - On PostgreSQL, rolls back the read-only transaction to release the FOR UPDATE
+          row lock cleanly before delegating to _apply_expiration()'s isolated session.
+        - On SQLite, preserves the shared StaticPool test transaction without rolling back.
+        """
+        if self.db.dirty or self.db.new or self.db.deleted:
+            raise AssessmentAttemptError(
+                "AssessmentAttemptService lifecycle operations require a clean session "
+                "without unrelated pending ORM writes."
+            )
+
+        bind = self.db.get_bind()
+        if bind and bind.dialect.name == "postgresql":
+            self.db.rollback()
+
+        return self._apply_expiration(attempt)
+
     # ==========================================================================
     # Attempt Lifecycle Operations
     # ==========================================================================
@@ -458,7 +489,7 @@ class AssessmentAttemptService:
 
         if locked_attempt.status == AttemptStatus.IN_PROGRESS:
             if self._is_expired(locked_attempt):
-                self._apply_expiration(locked_attempt)
+                self._apply_expiration_after_lock(locked_attempt)
             return locked_attempt
 
         if locked_attempt.status != AttemptStatus.INITIALIZED:
@@ -550,6 +581,13 @@ class AssessmentAttemptService:
             raise AttemptStateError(
                 f"Cannot save submission for attempt '{attempt_id}' in terminal status '{attempt.status}'."
             )
+
+        if self._is_expired(attempt):
+            res_attempt = self._apply_expiration_after_lock(attempt)
+            if res_attempt.status != AttemptStatus.IN_PROGRESS:
+                raise AttemptStateError(
+                    f"Cannot save submission for attempt '{attempt_id}' in terminal status '{res_attempt.status}'."
+                )
 
         # Step 2: Universal lock order - Lock child TaskSubmission second
         submission = self.submission_repo.get_submission(
@@ -653,39 +691,15 @@ class AssessmentAttemptService:
             .order_by(AssessmentTask.order_index.asc())
         )
         tasks = list(self.db.execute(tasks_stmt).scalars().all())
-        rubric_payload = {
-            "assessment_definition_id": str(attempt.assessment_definition_id),
-            "version": (
+        rubric_hash = compute_rubric_snapshot_hash(
+            assessment_definition_id=attempt.assessment_definition_id,
+            version=(
                 attempt.assessment_definition.version
                 if attempt.assessment_definition
                 else None
             ),
-            "tasks": [
-                {
-                    "task_id": str(t.id),
-                    "identifier": t.identifier,
-                    "order_index": t.order_index,
-                    "task_type": t.task_type.value,
-                    "payload": dict(t.payload) if t.payload else {},
-                    "evaluation_mode": (
-                        t.rubric.evaluation_mode.value if t.rubric else None
-                    ),
-                    "criteria": list(t.rubric.criteria)
-                    if t.rubric and t.rubric.criteria
-                    else [],
-                    "metadata": (
-                        dict(t.rubric.rubric_metadata)
-                        if t.rubric and t.rubric.rubric_metadata
-                        else {}
-                    ),
-                }
-                for t in tasks
-            ],
-        }
-        rubric_canonical = json.dumps(
-            rubric_payload, sort_keys=True, separators=(",", ":"), default=str
+            tasks=tasks,
         )
-        rubric_hash = hashlib.sha256(rubric_canonical.encode("utf-8")).hexdigest()
 
         # 2. Submission snapshot: submissions for this attempt
         subs_stmt = (
@@ -694,25 +708,11 @@ class AssessmentAttemptService:
             .order_by(TaskSubmission.task_id.asc())
         )
         subs = list(self.db.execute(subs_stmt).scalars().all())
-        submission_payload = {
-            "attempt_id": str(attempt.id),
-            "attempt_number": attempt.attempt_number,
-            "submissions": [
-                {
-                    "task_id": str(s.task_id),
-                    "revision": s.revision,
-                    "status": s.status.value,
-                    "payload": (
-                        dict(s.submission_payload) if s.submission_payload else {}
-                    ),
-                }
-                for s in subs
-            ],
-        }
-        sub_canonical = json.dumps(
-            submission_payload, sort_keys=True, separators=(",", ":"), default=str
+        submission_hash = compute_submission_snapshot_hash(
+            attempt_id=attempt.id,
+            attempt_number=attempt.attempt_number,
+            submissions=subs,
         )
-        submission_hash = hashlib.sha256(sub_canonical.encode("utf-8")).hexdigest()
 
         return rubric_hash, submission_hash
 
@@ -781,6 +781,20 @@ class AssessmentAttemptService:
             raise AttemptStateError(
                 f"Cannot submit attempt '{attempt_id}' in status '{attempt.status}'. Attempt must be IN_PROGRESS."
             )
+
+        if self._is_expired(attempt):
+            res_attempt = self._apply_expiration_after_lock(attempt)
+            if res_attempt.status in (
+                AttemptStatus.SUBMITTED,
+                AttemptStatus.EVALUATING,
+                AttemptStatus.EVALUATED,
+                AttemptStatus.MANUAL_REVIEW_PENDING,
+            ):
+                return res_attempt
+            if res_attempt.status != AttemptStatus.IN_PROGRESS:
+                raise AttemptStateError(
+                    f"Cannot submit attempt '{attempt_id}' in status '{res_attempt.status}'. Attempt must be IN_PROGRESS."
+                )
 
         now = datetime.now(UTC)
         attempt.status = AttemptStatus.SUBMITTED
@@ -869,6 +883,15 @@ class AssessmentAttemptService:
             raise AttemptStateError(
                 f"Cannot abandon attempt '{attempt_id}' in status '{attempt.status}'."
             )
+
+        if self._is_expired(attempt):
+            res_attempt = self._apply_expiration_after_lock(attempt)
+            if res_attempt.status == AttemptStatus.ABANDONED:
+                return res_attempt
+            if res_attempt.status != AttemptStatus.IN_PROGRESS:
+                raise AttemptStateError(
+                    f"Cannot abandon attempt '{attempt_id}' in status '{res_attempt.status}'."
+                )
 
         attempt.status = AttemptStatus.ABANDONED
         self.db.flush()

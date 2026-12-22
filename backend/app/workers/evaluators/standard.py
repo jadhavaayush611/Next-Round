@@ -18,6 +18,10 @@ from app.models.evaluation import (
 )
 from app.models.evaluation_rubric import EvaluationMode
 from app.models.task_submission import TaskSubmission, TaskSubmissionStatus
+from app.services.snapshot_hash import (
+    compute_rubric_snapshot_hash,
+    compute_submission_snapshot_hash,
+)
 from app.workers.evaluator import (
     BaseEvaluator,
     ClaimedRunContext,
@@ -81,8 +85,11 @@ class StandardAssessmentEvaluator(BaseEvaluator):
         """
         # Step 1: Load immutable evaluation input snapshots in a short-lived read session
         snapshots = self._load_snapshots(
+            run_id=context.run_id,
             attempt_id=context.attempt_id,
             assessment_definition_id=context.assessment_definition_id,
+            expected_rubric_hash=context.rubric_snapshot_hash,
+            expected_submission_hash=context.submission_snapshot_hash,
         )
 
         # Step 2: Session is closed; compute results with zero active locks
@@ -164,17 +171,27 @@ class StandardAssessmentEvaluator(BaseEvaluator):
 
     def _load_snapshots(
         self,
+        *,
+        run_id: uuid.UUID,
         attempt_id: uuid.UUID,
         assessment_definition_id: uuid.UUID,
+        expected_rubric_hash: str,
+        expected_submission_hash: str,
     ) -> list[TaskSnapshotInput]:
         """
         Loads task definitions, rubrics, and submissions in a short-lived session,
-        returning an immutable list of task evaluation snapshots.
+        verifies canonical snapshot hashes against the claimed run's expected hashes,
+        and returns an immutable list of task evaluation snapshots from the verified rows.
         """
         session = self.session_factory()
         try:
-            # 1. Fetch attempt verification
-            attempt = session.get(AssessmentAttempt, attempt_id)
+            # 1. Fetch attempt verification (including definition version for rubric hash)
+            attempt_stmt = (
+                select(AssessmentAttempt)
+                .where(AssessmentAttempt.id == attempt_id)
+                .options(selectinload(AssessmentAttempt.assessment_definition))
+            )
+            attempt = session.execute(attempt_stmt).scalar_one_or_none()
             if not attempt:
                 raise EvaluatorFatalError(
                     f"Assessment attempt '{attempt_id}' was not found in the database."
@@ -200,13 +217,42 @@ class StandardAssessmentEvaluator(BaseEvaluator):
                     f"Assessment definition '{assessment_definition_id}' has no configured tasks."
                 )
 
-            # 3. Fetch all task submissions for this attempt
-            sub_stmt = select(TaskSubmission).where(
-                TaskSubmission.attempt_id == attempt_id
+            # 3. Fetch all task submissions for this attempt in canonical task_id order
+            sub_stmt = (
+                select(TaskSubmission)
+                .where(TaskSubmission.attempt_id == attempt_id)
+                .order_by(TaskSubmission.task_id.asc())
             )
-            submissions = {
-                sub.task_id: sub for sub in session.execute(sub_stmt).scalars().all()
-            }
+            ordered_submissions = list(session.execute(sub_stmt).scalars().all())
+
+            # 4. Verify canonical rubric and submission snapshot hashes before evaluation
+            actual_rubric_hash = compute_rubric_snapshot_hash(
+                assessment_definition_id=attempt.assessment_definition_id,
+                version=(
+                    attempt.assessment_definition.version
+                    if attempt.assessment_definition
+                    else None
+                ),
+                tasks=tasks,
+            )
+            if actual_rubric_hash != expected_rubric_hash:
+                raise EvaluatorFatalError(
+                    f"Snapshot integrity verification failed for evaluation run '{run_id}': "
+                    f"rubric snapshot hash mismatch."
+                )
+
+            actual_submission_hash = compute_submission_snapshot_hash(
+                attempt_id=attempt.id,
+                attempt_number=attempt.attempt_number,
+                submissions=ordered_submissions,
+            )
+            if actual_submission_hash != expected_submission_hash:
+                raise EvaluatorFatalError(
+                    f"Snapshot integrity verification failed for evaluation run '{run_id}': "
+                    f"submission snapshot hash mismatch."
+                )
+
+            submissions = {sub.task_id: sub for sub in ordered_submissions}
 
             snapshots: list[TaskSnapshotInput] = []
             for task in tasks:

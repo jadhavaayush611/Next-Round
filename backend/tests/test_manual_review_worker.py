@@ -27,6 +27,10 @@ from app.models.evaluation_rubric import EvaluationMode, EvaluationRubric
 from app.models.user import User
 from app.repositories.evaluation import EvaluationRunRepository
 from app.services.assessment_attempt_service import AssessmentAttemptService
+from app.services.snapshot_hash import (
+    compute_rubric_snapshot_hash,
+    compute_submission_snapshot_hash,
+)
 from app.workers.evaluator import ClaimedRunContext, EvaluatorFatalError
 from app.workers.evaluators.standard import StandardAssessmentEvaluator
 from app.workers.worker import EvaluationWorker
@@ -219,7 +223,7 @@ def test_manual_only_task_persists_shell_and_routes_to_awaiting_manual_review(
 
 def test_unattempted_manual_task_records_unattempted_shell(db: Session) -> None:
     user = _create_user(db)
-    definition, [_] = _create_definition_with_tasks(
+    definition, [task] = _create_definition_with_tasks(
         db,
         [
             {
@@ -458,7 +462,7 @@ def test_semi_automated_non_mcq_with_automated_criteria_fails_explicitly(
 
 def test_automated_non_mcq_still_fails_explicitly(db: Session) -> None:
     user = _create_user(db)
-    definition, [_] = _create_definition_with_tasks(
+    definition, [task] = _create_definition_with_tasks(
         db,
         [
             {
@@ -486,6 +490,17 @@ def test_automated_non_mcq_still_fails_explicitly(db: Session) -> None:
     db.add(attempt)
     db.flush()
 
+    rubric_hash = compute_rubric_snapshot_hash(
+        assessment_definition_id=definition.id,
+        version=definition.version,
+        tasks=[task],
+    )
+    submission_hash = compute_submission_snapshot_hash(
+        attempt_id=attempt.id,
+        attempt_number=attempt.attempt_number,
+        submissions=[],
+    )
+
     evaluator = StandardAssessmentEvaluator(session_factory=_get_session_factory(db))
     context = ClaimedRunContext(
         run_id=uuid.uuid4(),
@@ -495,8 +510,8 @@ def test_automated_non_mcq_still_fails_explicitly(db: Session) -> None:
         evaluator_name="standard_assessment_evaluator",
         evaluator_version="v1.0.0",
         schema_version=1,
-        rubric_snapshot_hash="r",
-        submission_snapshot_hash="s",
+        rubric_snapshot_hash=rubric_hash,
+        submission_snapshot_hash=submission_hash,
         delivery_attempts=0,
         max_delivery_attempts=3,
         lease_token=uuid.uuid4(),

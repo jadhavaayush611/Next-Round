@@ -980,3 +980,67 @@ def test_route_precedence_and_catalog_endpoint_regression(
     assert def_res.status_code == status.HTTP_200_OK
     assert def_res.json()["id"] == str(published_assessment.id)
     assert def_res.json()["identifier"] == published_assessment.identifier
+
+
+def test_api_post_lock_expiry_returns_410_and_persists_expired_after_get_db_closes(
+    client: TestClient,
+    db: Session,
+    published_assessment: AssessmentDefinition,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Verifies that when post-lock expiry triggers during a FastAPI request
+    (after get_current_user's read-only SELECT), the endpoint returns HTTP 410
+    and EXPIRED remains persisted in DB after get_db() closes.
+    """
+    from app.models.assessment_attempt import AttemptStatus
+    from app.services.assessment_attempt_service import AssessmentAttemptService
+
+    _, headers, _ = register_user(client, "api_post_lock_exp@example.com")
+    init_res = client.post(
+        f"/api/v1/assessments/{published_assessment.id}/attempts",
+        headers=headers,
+    )
+    assert init_res.status_code == status.HTTP_201_CREATED
+    attempt_id = uuid.UUID(init_res.json()["id"])
+
+    start_res = client.post(
+        f"/api/v1/assessments/attempts/{attempt_id}/start",
+        headers=headers,
+    )
+    assert start_res.status_code == status.HTTP_200_OK
+
+    coding_task = next(
+        t for t in published_assessment.tasks if t.task_type == TaskType.CODING
+    )
+
+    calls = 0
+
+    def _flip_expired(
+        self: AssessmentAttemptService,
+        att: AssessmentAttempt,
+        now: datetime | None = None,
+    ) -> bool:
+        nonlocal calls
+        calls += 1
+        return calls >= 2
+
+    monkeypatch.setattr(AssessmentAttemptService, "_is_expired", _flip_expired)
+
+    save_res = client.put(
+        f"/api/v1/assessments/attempts/{attempt_id}/tasks/{coding_task.id}/submission",
+        headers=headers,
+        json={
+            "expected_revision": 1,
+            "submission_payload": {
+                "code": "def solve(): return 1",
+                "language": "python",
+            },
+        },
+    )
+    assert save_res.status_code == status.HTTP_410_GONE
+
+    with Session(bind=db.get_bind()) as check_db:
+        persisted = check_db.get(AssessmentAttempt, attempt_id)
+        assert persisted is not None
+        assert persisted.status == AttemptStatus.EXPIRED

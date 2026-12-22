@@ -23,7 +23,11 @@ class TaskSubmissionRepository(BaseRepository[TaskSubmission]):
         super().__init__(TaskSubmission, db)
 
     def _apply_for_update(self, stmt: Any) -> Any:
-        """Applies row-level FOR UPDATE locking on PostgreSQL."""
+        """
+        Applies row-level FOR UPDATE locking on PostgreSQL and refreshes the
+        SQLAlchemy identity map with populate_existing=True.
+        """
+        stmt = stmt.execution_options(populate_existing=True)
         bind = self.db.get_bind()
         if bind and bind.dialect.name == "postgresql":
             return stmt.with_for_update()

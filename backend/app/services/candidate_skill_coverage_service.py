@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.models.candidate_claim import ClaimOrigin, ClaimType
 from app.models.candidate_skill import CandidateSkill
+from app.models.evidence_item import EvidenceItem
 from app.models.evidence_source import EvidenceSourceStatus
 from app.models.user import User
 from app.models.verification_result import (
@@ -29,6 +30,7 @@ from app.schemas.candidate_skill_coverage import (
     UnassociatedSkillClaimDetail,
 )
 from app.schemas.claim_evidence_match import EvidenceMatchItem
+from app.services.assessment_evidence_scope import get_current_assessment_item_ids
 from app.services.claim_evidence_matching_service import (
     MATCH_PRIORITY,
     ClaimEvidenceMatchingService,
@@ -84,6 +86,15 @@ class CandidateSkillCoverageService:
         # 2. Initialize status summary with 0 for all enum values
         status_summary = {st.value: 0 for st in CandidateSkillCoverageStatus}
 
+        # Precompute current (non-superseded) assessment evidence items in one batched query
+        all_evidence_items: list[EvidenceItem] = [
+            link.evidence_item
+            for cs in all_candidate_skills
+            for link in cs.evidence_links
+            if link.evidence_item is not None
+        ]
+        current_item_ids = get_current_assessment_item_ids(self.db, all_evidence_items)
+
         # 3. Evaluate coverage for all matching skills
         evaluated_items: list[CandidateSkillCoverageItem] = []
         for cs in all_candidate_skills:
@@ -91,6 +102,7 @@ class CandidateSkillCoverageService:
                 user=user,
                 candidate_skill=cs,
                 freshness_threshold_days=freshness_threshold_days,
+                current_item_ids=current_item_ids,
             )
             status_summary[item.coverage_status.value] += 1
             evaluated_items.append(item)
@@ -150,10 +162,18 @@ class CandidateSkillCoverageService:
         user: User,
         candidate_skill: CandidateSkill,
         freshness_threshold_days: int | None,
+        current_item_ids: set[uuid.UUID] | None = None,
     ) -> CandidateSkillCoverageItem:
         """
         Deterministically evaluate coverage for a single CandidateSkill record.
         """
+        if current_item_ids is None:
+            skill_items = [
+                link.evidence_item
+                for link in candidate_skill.evidence_links
+                if link.evidence_item is not None
+            ]
+            current_item_ids = get_current_assessment_item_ids(self.db, skill_items)
         # Resolve canonical skill metadata
         skill = candidate_skill.skill or self.skill_repo.get_by_id(
             candidate_skill.skill_id
@@ -246,6 +266,9 @@ class CandidateSkillCoverageService:
                     or not item.evidence_source
                     or item.evidence_source.user_id != user.id
                 ):
+                    continue
+
+                if item.id not in current_item_ids:
                     continue
 
                 source = item.evidence_source

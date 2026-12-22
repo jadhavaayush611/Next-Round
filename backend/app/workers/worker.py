@@ -1,11 +1,13 @@
 import os
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
 
 from loguru import logger
 from sqlalchemy import update
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.config.settings import settings
@@ -62,6 +64,7 @@ class EvaluationWorker:
         heartbeat_interval_seconds: float | None = None,
         shutdown_timeout_seconds: float | None = None,
         backoff_base_seconds: int | None = None,
+        reap_interval_seconds: float | None = None,
         enabled: bool | None = None,
     ) -> None:
         self.session_factory = session_factory
@@ -93,6 +96,11 @@ class EvaluationWorker:
             if backoff_base_seconds is not None
             else settings.EVALUATION_WORKER_BACKOFF_BASE_SECONDS
         )
+        self.reap_interval_seconds = (
+            reap_interval_seconds
+            if reap_interval_seconds is not None
+            else settings.EVALUATION_WORKER_REAP_INTERVAL_SECONDS
+        )
         self.enabled = (
             enabled if enabled is not None else settings.EVALUATION_WORKER_ENABLED
         )
@@ -112,6 +120,8 @@ class EvaluationWorker:
             raise ValueError("shutdown_timeout_seconds must be strictly positive.")
         if self.backoff_base_seconds <= 0:
             raise ValueError("backoff_base_seconds must be strictly positive.")
+        if self.reap_interval_seconds <= 0:
+            raise ValueError("reap_interval_seconds must be strictly positive.")
 
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -332,11 +342,39 @@ class EvaluationWorker:
         if eval_result is not None:
             self._persist_results(context, eval_result)
 
+    @staticmethod
+    def _is_deterministic_integrity_error(exc: IntegrityError) -> bool:
+        """
+        Inspects an IntegrityError to distinguish deterministic schema/invariant
+        violations (NOT NULL, FK, CHECK, duplicate task/criterion within a single run)
+        from potentially recoverable serialization/race integrity failures.
+        """
+        pgcode = getattr(exc.orig, "pgcode", None)
+        if pgcode in ("23502", "23503", "23514"):
+            return True
+        msg = str(exc).lower()
+        return any(
+            token in msg
+            for token in (
+                "not null constraint failed",
+                "foreign key constraint failed",
+                "check constraint failed",
+                "uq_task_evaluations_run_task",
+                "uq_criterion_evaluations_task_criterion",
+            )
+        )
+
     def _persist_results(
         self, context: ClaimedRunContext, eval_result: EvaluationResult
     ) -> None:
-        """Atomically persists evaluation results in a short-lived session."""
+        """Atomically persists evaluation results and evidence projection in a short-lived session."""
+        from app.services.assessment_evidence_projection_service import (
+            AssessmentEvidenceProjectionService,
+            AssessmentProjectionError,
+        )
+
         session = self.session_factory()
+        persist_exc: Exception | None = None
         try:
             repo = EvaluationRunRepository(session)
             success = repo.persist_evaluation_results(
@@ -345,30 +383,63 @@ class EvaluationWorker:
                 task_evaluations=eval_result.task_evaluations,
                 final_status=eval_result.final_status,
             )
-            if success and eval_result.final_status == EvaluationRunStatus.COMPLETED:
-                from app.services.assessment_evidence_projection_service import (
-                    AssessmentEvidenceProjectionService,
-                )
-
-                AssessmentEvidenceProjectionService(session).project_completed_run(
-                    context.run_id
-                )
-            session.commit()
             if not success:
                 logger.warning(
                     f"Stale worker write rejected: run '{context.run_id}' lease token expired or was reclaimed."
                 )
-            else:
-                logger.info(
-                    f"Successfully evaluated and persisted results for run '{context.run_id}'."
+                return
+
+            if eval_result.final_status == EvaluationRunStatus.COMPLETED:
+                AssessmentEvidenceProjectionService(session).project_completed_run(
+                    context.run_id
                 )
-        except Exception as exc:
-            session.rollback()
-            logger.error(
-                f"Error persisting evaluation results for run '{context.run_id}': {exc}"
+            session.commit()
+            logger.info(
+                f"Successfully evaluated and persisted results for run '{context.run_id}'."
             )
+            return
+        except Exception as exc:
+            persist_exc = exc
+            try:
+                session.rollback()
+            except Exception as rb_exc:
+                logger.error(
+                    f"Rollback failed during persistence recovery for run '{context.run_id}': {rb_exc}"
+                )
         finally:
             session.close()
+
+        if persist_exc is None:
+            return
+
+        if isinstance(persist_exc, AssessmentProjectionError):
+            logger.error(
+                f"Deterministic projection failure for run '{context.run_id}': {persist_exc}"
+            )
+            self._fail_run(context, f"Assessment projection failed: {persist_exc}")
+        elif isinstance(persist_exc, IntegrityError):
+            if self._is_deterministic_integrity_error(persist_exc):
+                logger.error(
+                    f"Deterministic integrity error persisting run '{context.run_id}': {persist_exc}"
+                )
+                self._fail_run(context, f"Deterministic integrity error: {persist_exc}")
+            else:
+                logger.warning(
+                    f"Recoverable integrity error persisting run '{context.run_id}': {persist_exc}"
+                )
+                self._retry_run(
+                    context, f"Integrity error during persistence: {persist_exc}"
+                )
+        elif isinstance(persist_exc, (OperationalError, TimeoutError, ConnectionError)):
+            logger.warning(
+                f"Transient persistence/projection error for run '{context.run_id}': {persist_exc}"
+            )
+            self._retry_run(context, f"Transient persistence error: {persist_exc}")
+        else:
+            logger.exception(
+                f"Unexpected error persisting evaluation results for run '{context.run_id}': {persist_exc}"
+            )
+            self._retry_run(context, f"Unexpected persistence error: {persist_exc}")
 
     def _fail_run(self, context: ClaimedRunContext, error_message: str) -> None:
         """Marks run as FAILED under lease fence in a short-lived session."""
@@ -413,11 +484,42 @@ class EvaluationWorker:
         finally:
             session.close()
 
+    def reap_stale_runs_once(self) -> int:
+        """Reaps stale exhausted evaluation runs in an isolated short-lived session."""
+        session = self.session_factory()
+        try:
+            repo = EvaluationRunRepository(session)
+            reaped_count = repo.reap_stale_exhausted_runs()
+            session.commit()
+            if reaped_count > 0:
+                logger.warning(
+                    f"Worker '{self.worker_id}' reaped {reaped_count} stale exhausted run(s)."
+                )
+            return reaped_count
+        except Exception as exc:
+            session.rollback()
+            logger.error(
+                f"Error reaping stale exhausted runs in worker '{self.worker_id}': {exc}"
+            )
+            return 0
+        finally:
+            session.close()
+
     def _run_loop(self) -> None:
         """Dedicated worker thread loop."""
         logger.info(f"Worker loop started for '{self.worker_id}'.")
+        last_reap_at = time.monotonic()
+        if not self._stop_event.is_set():
+            self.reap_stale_runs_once()
+            last_reap_at = time.monotonic()
+
         while not self._stop_event.is_set():
             try:
+                now_mono = time.monotonic()
+                if now_mono - last_reap_at >= self.reap_interval_seconds:
+                    self.reap_stale_runs_once()
+                    last_reap_at = time.monotonic()
+
                 claimed = self.poll_and_process_once()
                 if not claimed and not self._stop_event.is_set():
                     self._stop_event.wait(timeout=self.poll_interval_seconds)

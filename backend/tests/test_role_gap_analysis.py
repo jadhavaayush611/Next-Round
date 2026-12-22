@@ -1975,3 +1975,268 @@ def test_gap_analysis_unlinked_source_level_assessment_excluded(db: Session) -> 
     assert res.status == GapAnalysisStatus.ASSESSMENT_PENDING_VERIFICATION
     assert res.scope_outcomes == []
     assert res.supporting_records.verification_result_ids == []
+
+
+def _add_gap_run_for_attempt(
+    db: Session,
+    *,
+    attempt_id: uuid.UUID,
+    definition_id: uuid.UUID,
+    task_id: uuid.UUID,
+    run_number: int,
+    determination: Any,
+    status: Any = None,
+) -> Any:
+    from app.models.evaluation import (
+        CriterionEvaluation,
+        EvaluationRun,
+        EvaluationRunStatus,
+        ParticipationStatus,
+        TaskEvaluation,
+    )
+    from app.models.evaluation_rubric import EvaluationMode
+    from app.services.assessment_evidence_projection_service import (
+        AssessmentEvidenceProjectionService,
+    )
+
+    run_status = status or EvaluationRunStatus.COMPLETED
+    run = EvaluationRun(
+        attempt_id=attempt_id,
+        assessment_definition_id=definition_id,
+        run_number=run_number,
+        status=run_status,
+        evaluator_name="standard_assessment_evaluator",
+        evaluator_version="v1.0.0",
+        schema_version=1,
+        rubric_snapshot_hash=f"gap-r-{run_number}",
+        submission_snapshot_hash=f"gap-s-{run_number}",
+        completed_at=datetime.now(UTC)
+        if run_status == EvaluationRunStatus.COMPLETED
+        else None,
+    )
+    db.add(run)
+    db.flush()
+
+    if run_status == EvaluationRunStatus.COMPLETED:
+        criteria = [{"id": "c1", "name": "C1", "description": "D"}]
+        te = TaskEvaluation(
+            evaluation_run_id=run.id,
+            attempt_id=attempt_id,
+            task_id=task_id,
+            assessment_definition_id=definition_id,
+            participation_status=ParticipationStatus.ATTEMPTED,
+            evaluation_mode=EvaluationMode.AUTOMATED,
+            is_automated_complete=True,
+            is_manual_complete=True,
+            task_payload_snapshot={},
+            rubric_criteria_snapshot=criteria,
+            rubric_metadata_snapshot={},
+            submission_payload_snapshot={"selected_option_ids": ["o1"]},
+            evaluator_version="v1.0.0",
+            schema_version=1,
+        )
+        db.add(te)
+        db.flush()
+        db.add(
+            CriterionEvaluation(
+                task_evaluation_id=te.id,
+                criterion_id="c1",
+                determination=determination,
+                rationale="Gap re-eval",
+                is_final=True,
+            )
+        )
+        db.flush()
+        AssessmentEvidenceProjectionService(db).project_completed_run(run.id)
+        db.flush()
+    return run
+
+
+def test_gap_analysis_superseded_run_excluded_and_history_preserved(
+    db: Session,
+) -> None:
+    """Run #1 COMPLETED/CONTRADICTED superseded by Run #2 COMPLETED/SUPPORTED yields SUPPORTED_EVIDENCE."""
+    from app.models.assessment_attempt import AssessmentAttempt
+    from app.models.candidate_skill import CandidateSkill, CandidateSkillEvidence
+    from app.models.evaluation import CriterionDetermination, EvaluationRun
+
+    user = create_test_user(db)
+    target = create_test_target(db, user)
+    skill = Skill(canonical_name="Go", category="Language", aliases=[])
+    db.add(skill)
+    db.flush()
+    req = RoleRequirement(
+        candidate_target_id=target.id,
+        skill_id=skill.id,
+        requirement_text="Go services",
+        requirement_type=RequirementType.SKILL,
+        importance=RequirementImportance.REQUIRED,
+        source_type=RequirementSourceType.JOB_DESCRIPTION,
+    )
+    db.add(req)
+    db.flush()
+
+    proj1 = _project_gap_assessment_tasks(
+        db, user=user, tasks_spec=[(skill, CriterionDetermination.NOT_MET)]
+    )
+    attempt = db.get(AssessmentAttempt, proj1.attempt_id)
+    assert attempt is not None
+    task_id = uuid.UUID(
+        db.get(EvidenceItem, proj1.projected_item_ids[0]).observed_data["task_id"]  # type: ignore[union-attr,index]
+    )
+
+    # Unrelated supported claim remains unaffected
+    claim = CandidateClaim(
+        user_id=user.id,
+        claim_type=ClaimType.SKILL,
+        claim_text="Go microservices",
+        origin=ClaimOrigin.USER_DECLARED,
+    )
+    db.add(claim)
+    db.flush()
+    db.add(
+        VerificationResult(
+            candidate_claim_id=claim.id,
+            verification_type=VerificationType.CLAIM_SUPPORT,
+            outcome=VerificationOutcome.SUPPORTED,
+            method_version="claim-v1",
+            explanation="Supported resume claim.",
+        )
+    )
+    cs = db.query(CandidateSkill).filter_by(user_id=user.id, skill_id=skill.id).one()
+    db.add(
+        CandidateSkillEvidence(candidate_skill_id=cs.id, candidate_claim_id=claim.id)
+    )
+    db.flush()
+
+    _add_gap_run_for_attempt(
+        db,
+        attempt_id=attempt.id,
+        definition_id=attempt.assessment_definition_id,
+        task_id=task_id,
+        run_number=2,
+        determination=CriterionDetermination.MET,
+    )
+    db.expire_all()
+
+    report = RoleGapAnalysisService(db).analyze_target_gaps(user, target.id)
+    res = report.requirements[0]
+    assert res.status == GapAnalysisStatus.SUPPORTED_EVIDENCE
+    assert len(res.scope_outcomes) == 2  # 1 claim + 1 current assessment item
+    assert (
+        db.query(EvaluationRun).filter(EvaluationRun.attempt_id == attempt.id).count()
+        == 2
+    )
+
+
+def test_gap_analysis_newer_failed_or_manual_review_run_keeps_completed_run_active(
+    db: Session,
+) -> None:
+    """Newer FAILED or AWAITING_MANUAL_REVIEW run does not suppress prior COMPLETED Run #1."""
+    from app.models.assessment_attempt import AssessmentAttempt
+    from app.models.evaluation import CriterionDetermination, EvaluationRunStatus
+
+    user = create_test_user(db)
+    target = create_test_target(db, user)
+    skill = Skill(canonical_name="Kotlin", category="Language", aliases=[])
+    db.add(skill)
+    db.flush()
+    db.add(
+        RoleRequirement(
+            candidate_target_id=target.id,
+            skill_id=skill.id,
+            requirement_text="Kotlin backend",
+            requirement_type=RequirementType.SKILL,
+            importance=RequirementImportance.REQUIRED,
+            source_type=RequirementSourceType.JOB_DESCRIPTION,
+        )
+    )
+    db.flush()
+
+    proj1 = _project_gap_assessment_tasks(
+        db, user=user, tasks_spec=[(skill, CriterionDetermination.MET)]
+    )
+    attempt = db.get(AssessmentAttempt, proj1.attempt_id)
+    assert attempt is not None
+    task_id = uuid.UUID(
+        db.get(EvidenceItem, proj1.projected_item_ids[0]).observed_data["task_id"]  # type: ignore[union-attr,index]
+    )
+    _add_gap_run_for_attempt(
+        db,
+        attempt_id=attempt.id,
+        definition_id=attempt.assessment_definition_id,
+        task_id=task_id,
+        run_number=2,
+        determination=CriterionDetermination.NOT_MET,
+        status=EvaluationRunStatus.FAILED,
+    )
+    _add_gap_run_for_attempt(
+        db,
+        attempt_id=attempt.id,
+        definition_id=attempt.assessment_definition_id,
+        task_id=task_id,
+        run_number=3,
+        determination=CriterionDetermination.NOT_MET,
+        status=EvaluationRunStatus.AWAITING_MANUAL_REVIEW,
+    )
+
+    report = RoleGapAnalysisService(db).analyze_target_gaps(user, target.id)
+    assert report.requirements[0].status == GapAnalysisStatus.SUPPORTED_EVIDENCE
+
+
+@pytest.mark.parametrize(
+    "bad_status",
+    [
+        EvidenceSourceStatus.REVOKED,
+        EvidenceSourceStatus.INACCESSIBLE,
+        EvidenceSourceStatus.ERROR,
+        EvidenceSourceStatus.NOT_CHECKED,
+    ],
+)
+def test_gap_analysis_non_available_sources_excluded_and_do_not_contaminate(
+    db: Session, bad_status: EvidenceSourceStatus
+) -> None:
+    """
+    REVOKED, INACCESSIBLE, ERROR, and NOT_CHECKED sources with historical CONTRADICTED/SUPPORTED
+    yield UNAVAILABLE_EVIDENCE alone and do not contaminate an AVAILABLE source.
+    """
+    from app.models.evaluation import CriterionDetermination
+
+    user = create_test_user(db)
+    target = create_test_target(db, user)
+    skill = Skill(
+        canonical_name=f"Scala-{bad_status.value}", category="Language", aliases=[]
+    )
+    db.add(skill)
+    db.flush()
+    db.add(
+        RoleRequirement(
+            candidate_target_id=target.id,
+            skill_id=skill.id,
+            requirement_text="Scala systems",
+            requirement_type=RequirementType.SKILL,
+            importance=RequirementImportance.REQUIRED,
+            source_type=RequirementSourceType.JOB_DESCRIPTION,
+        )
+    )
+    db.flush()
+
+    proj_bad = _project_gap_assessment_tasks(
+        db, user=user, tasks_spec=[(skill, CriterionDetermination.NOT_MET)]
+    )
+    bad_src = db.get(EvidenceSource, proj_bad.evidence_source_id)
+    assert bad_src is not None
+    bad_src.access_status = bad_status
+    db.flush()
+
+    report_only_bad = RoleGapAnalysisService(db).analyze_target_gaps(user, target.id)
+    assert (
+        report_only_bad.requirements[0].status == GapAnalysisStatus.UNAVAILABLE_EVIDENCE
+    )
+
+    # Add an AVAILABLE SUPPORTED assessment source -> no MIXED_VERIFICATION contamination
+    _project_gap_assessment_tasks(
+        db, user=user, tasks_spec=[(skill, CriterionDetermination.MET)]
+    )
+    report_mixed = RoleGapAnalysisService(db).analyze_target_gaps(user, target.id)
+    assert report_mixed.requirements[0].status == GapAnalysisStatus.SUPPORTED_EVIDENCE

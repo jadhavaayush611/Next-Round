@@ -80,6 +80,7 @@ class Settings(BaseSettings):
     EVALUATION_WORKER_HEARTBEAT_INTERVAL_SECONDS: float = 60.0
     EVALUATION_WORKER_SHUTDOWN_TIMEOUT_SECONDS: float = 10.0
     EVALUATION_WORKER_BACKOFF_BASE_SECONDS: int = 5
+    EVALUATION_WORKER_REAP_INTERVAL_SECONDS: float = 60.0
 
     @model_validator(mode="after")
     def validate_evaluation_worker_settings(self) -> "Settings":
@@ -110,6 +111,10 @@ class Settings(BaseSettings):
         if self.EVALUATION_WORKER_BACKOFF_BASE_SECONDS <= 0:
             raise ValueError(
                 "EVALUATION_WORKER_BACKOFF_BASE_SECONDS must be strictly positive."
+            )
+        if self.EVALUATION_WORKER_REAP_INTERVAL_SECONDS <= 0:
+            raise ValueError(
+                "EVALUATION_WORKER_REAP_INTERVAL_SECONDS must be strictly positive."
             )
         return self
 
