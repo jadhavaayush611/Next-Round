@@ -154,3 +154,49 @@ class AssessmentDefinitionRepository(BaseRepository[AssessmentDefinition]):
 
         items = self.db.execute(stmt).scalars().all()
         return items, total
+
+    def list_latest_published_for_skills(
+        self, skill_ids: set[uuid.UUID]
+    ) -> Sequence[AssessmentDefinition]:
+        """
+        Fetch all latest PUBLISHED assessment definitions that contain at least one
+        task linked to an active Competency for any of the given canonical skill_ids.
+        Eagerly loads tasks -> competency -> skill without loading private rubrics.
+        """
+        if not skill_ids:
+            return []
+
+        subq = (
+            select(
+                self.model.identifier.label("sub_identifier"),
+                func.max(self.model.version).label("max_version"),
+            )
+            .where(self.model.status == AssessmentStatus.PUBLISHED)
+            .group_by(self.model.identifier)
+            .subquery()
+        )
+
+        stmt = (
+            select(self.model)
+            .join(
+                subq,
+                (self.model.identifier == subq.c.sub_identifier)
+                & (self.model.version == subq.c.max_version),
+            )
+            .where(
+                self.model.status == AssessmentStatus.PUBLISHED,
+                self.model.tasks.any(
+                    AssessmentTask.competency.has(
+                        Competency.skill_id.in_(skill_ids)
+                        & Competency.is_active.is_(True)
+                    )
+                ),
+            )
+            .options(
+                selectinload(self.model.tasks)
+                .selectinload(AssessmentTask.competency)
+                .selectinload(Competency.skill),
+            )
+            .order_by(self.model.identifier.asc(), self.model.version.desc())
+        )
+        return self.db.execute(stmt).scalars().all()

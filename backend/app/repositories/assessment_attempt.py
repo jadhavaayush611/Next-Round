@@ -195,3 +195,25 @@ class AssessmentAttemptRepository(BaseRepository[AssessmentAttempt]):
             attempt.submitted_at = submitted_at
         self.db.flush()
         return attempt
+
+    def list_attempts_for_definitions(
+        self,
+        user_id: uuid.UUID,
+        definition_ids: set[uuid.UUID],
+    ) -> Sequence[AssessmentAttempt]:
+        """
+        Read-only fetch of candidate attempts for a specific set of assessment definitions,
+        ordered newest first. Does not mutate or lock rows.
+        """
+        if not definition_ids:
+            return []
+
+        stmt = (
+            select(self.model)
+            .where(
+                self.model.user_id == user_id,
+                self.model.assessment_definition_id.in_(definition_ids),
+            )
+            .order_by(self.model.created_at.desc(), self.model.id.desc())
+        )
+        return self.db.execute(stmt).scalars().all()
