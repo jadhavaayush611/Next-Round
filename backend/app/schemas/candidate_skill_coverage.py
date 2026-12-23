@@ -24,6 +24,9 @@ class CandidateSkillCoverageStatus(enum.StrEnum):
     CLAIM_SUPPORTED = "CLAIM_SUPPORTED"
     CLAIM_CONTRADICTED = "CLAIM_CONTRADICTED"
     CLAIM_INCONCLUSIVE = "CLAIM_INCONCLUSIVE"
+    ASSESSMENT_SUPPORTED = "ASSESSMENT_SUPPORTED"
+    ASSESSMENT_CONTRADICTED = "ASSESSMENT_CONTRADICTED"
+    ASSESSMENT_INCONCLUSIVE = "ASSESSMENT_INCONCLUSIVE"
     EVIDENCE_UNAVAILABLE = "EVIDENCE_UNAVAILABLE"
     MIXED_VERIFICATION = "MIXED_VERIFICATION"
 
@@ -101,6 +104,22 @@ class SourceScopeOutcome(BaseModel):
     checked_at: datetime
 
 
+class AssessmentScopeOutcome(BaseModel):
+    """Latest evaluated assessment verification determination for an evidence item scope."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    evidence_item_id: uuid.UUID
+    evidence_source_id: uuid.UUID
+    source_uri: str
+    source_status: EvidenceSourceStatus
+    latest_outcome: VerificationOutcome
+    verification_result_id: uuid.UUID
+    method_version: str
+    explanation: str
+    checked_at: datetime
+
+
 class CandidateSkillCoverageItem(BaseModel):
     """Coverage determination and supporting records for a single candidate skill."""
 
@@ -122,6 +141,7 @@ class CandidateSkillCoverageItem(BaseModel):
     potential_evidence_matches: list[EvidenceMatchItem] = Field(default_factory=list)
     claim_outcomes: list[ClaimScopeOutcome] = Field(default_factory=list)
     source_outcomes: list[SourceScopeOutcome] = Field(default_factory=list)
+    assessment_outcomes: list[AssessmentScopeOutcome] = Field(default_factory=list)
 
 
 class UnassociatedSkillClaimDetail(BaseModel):

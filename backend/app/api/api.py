@@ -1,6 +1,8 @@
 from fastapi import APIRouter
 
 from app.api.endpoints import (
+    assessment_attempts,
+    assessments,
     auth,
     candidate_claims,
     candidate_profiles,
@@ -8,6 +10,7 @@ from app.api.endpoints import (
     candidate_targets,
     evidence_sources,
     resumes,
+    reviews,
     users,
 )
 
@@ -30,6 +33,12 @@ api_router.include_router(
 )
 api_router.include_router(
     candidate_targets.router, prefix="/candidate-targets", tags=["candidate-targets"]
+)
+api_router.include_router(
+    candidate_targets.router,
+    prefix="/candidate/targets",
+    tags=["candidate-targets"],
+    include_in_schema=False,
 )
 api_router.include_router(
     candidate_targets.router,
@@ -60,3 +69,16 @@ api_router.include_router(
 api_router.include_router(
     evidence_sources.router, prefix="/evidence-sources", tags=["evidence-sources"]
 )
+
+# Assessment Attempt Foundation (Mounted BEFORE assessments to prevent route shadowing)
+api_router.include_router(
+    assessment_attempts.router, prefix="/assessments", tags=["assessment-attempts"]
+)
+
+# Assessment Catalog Foundation
+api_router.include_router(
+    assessments.router, prefix="/assessments", tags=["assessments"]
+)
+
+# Manual Review Foundation
+api_router.include_router(reviews.router, prefix="/reviews", tags=["reviews"])

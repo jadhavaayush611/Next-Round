@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.models.candidate_claim import ClaimOrigin, ClaimType
 from app.models.candidate_skill import CandidateSkill
+from app.models.evidence_item import EvidenceItem
 from app.models.evidence_source import EvidenceSourceStatus
 from app.models.user import User
 from app.models.verification_result import (
@@ -17,6 +18,7 @@ from app.repositories.candidate_claim import CandidateClaimRepository
 from app.repositories.candidate_skill import CandidateSkillRepository
 from app.repositories.skill import SkillRepository
 from app.schemas.candidate_skill_coverage import (
+    AssessmentScopeOutcome,
     CandidateSkillCoverageItem,
     CandidateSkillCoverageReport,
     CandidateSkillCoverageStatus,
@@ -28,6 +30,7 @@ from app.schemas.candidate_skill_coverage import (
     UnassociatedSkillClaimDetail,
 )
 from app.schemas.claim_evidence_match import EvidenceMatchItem
+from app.services.assessment_evidence_scope import get_current_assessment_item_ids
 from app.services.claim_evidence_matching_service import (
     MATCH_PRIORITY,
     ClaimEvidenceMatchingService,
@@ -83,6 +86,15 @@ class CandidateSkillCoverageService:
         # 2. Initialize status summary with 0 for all enum values
         status_summary = {st.value: 0 for st in CandidateSkillCoverageStatus}
 
+        # Precompute current (non-superseded) assessment evidence items in one batched query
+        all_evidence_items: list[EvidenceItem] = [
+            link.evidence_item
+            for cs in all_candidate_skills
+            for link in cs.evidence_links
+            if link.evidence_item is not None
+        ]
+        current_item_ids = get_current_assessment_item_ids(self.db, all_evidence_items)
+
         # 3. Evaluate coverage for all matching skills
         evaluated_items: list[CandidateSkillCoverageItem] = []
         for cs in all_candidate_skills:
@@ -90,6 +102,7 @@ class CandidateSkillCoverageService:
                 user=user,
                 candidate_skill=cs,
                 freshness_threshold_days=freshness_threshold_days,
+                current_item_ids=current_item_ids,
             )
             status_summary[item.coverage_status.value] += 1
             evaluated_items.append(item)
@@ -149,10 +162,18 @@ class CandidateSkillCoverageService:
         user: User,
         candidate_skill: CandidateSkill,
         freshness_threshold_days: int | None,
+        current_item_ids: set[uuid.UUID] | None = None,
     ) -> CandidateSkillCoverageItem:
         """
         Deterministically evaluate coverage for a single CandidateSkill record.
         """
+        if current_item_ids is None:
+            skill_items = [
+                link.evidence_item
+                for link in candidate_skill.evidence_links
+                if link.evidence_item is not None
+            ]
+            current_item_ids = get_current_assessment_item_ids(self.db, skill_items)
         # Resolve canonical skill metadata
         skill = candidate_skill.skill or self.skill_repo.get_by_id(
             candidate_skill.skill_id
@@ -167,6 +188,7 @@ class CandidateSkillCoverageService:
         raw_potential_matches: list[EvidenceMatchItem] = []
         claim_scope_outcomes_dict: dict[uuid.UUID, ClaimScopeOutcome] = {}
         source_scope_outcomes_dict: dict[uuid.UUID, SourceScopeOutcome] = {}
+        assessment_scope_outcomes_dict: dict[uuid.UUID, AssessmentScopeOutcome] = {}
 
         now_utc = datetime.now(UTC)
 
@@ -246,6 +268,9 @@ class CandidateSkillCoverageService:
                 ):
                     continue
 
+                if item.id not in current_item_ids:
+                    continue
+
                 source = item.evidence_source
 
                 # Staleness evaluation (only when freshness_threshold_days is caller-supplied)
@@ -302,6 +327,33 @@ class CandidateSkillCoverageService:
                 else:
                     historical_unavailable_evidence.append(item_detail)
 
+                # Evaluate assessment-level verification checks strictly via VerificationEvidence on this EvidenceItem
+                assessment_vrs = [
+                    vr for vr in item_vrs if self._is_assessment_scope_check(vr)
+                ]
+                if (
+                    assessment_vrs
+                    and source.access_status == EvidenceSourceStatus.AVAILABLE
+                    and item.id not in assessment_scope_outcomes_dict
+                ):
+                    sorted_assessment_vrs = sorted(
+                        assessment_vrs,
+                        key=lambda r: (r.checked_at, r.created_at),
+                        reverse=True,
+                    )
+                    latest_assessment_vr = sorted_assessment_vrs[0]
+                    assessment_scope_outcomes_dict[item.id] = AssessmentScopeOutcome(
+                        evidence_item_id=item.id,
+                        evidence_source_id=source.id,
+                        source_uri=source.source_uri,
+                        source_status=source.access_status,
+                        latest_outcome=latest_assessment_vr.outcome,
+                        verification_result_id=latest_assessment_vr.id,
+                        method_version=latest_assessment_vr.method_version,
+                        explanation=latest_assessment_vr.explanation,
+                        checked_at=latest_assessment_vr.checked_at,
+                    )
+
                 # Evaluate source-level verification checks (e.g. SOURCE_EXISTENCE)
                 source_vrs = [
                     vr
@@ -345,6 +397,7 @@ class CandidateSkillCoverageService:
 
         claim_outcomes = list(claim_scope_outcomes_dict.values())
         source_outcomes = list(source_scope_outcomes_dict.values())
+        assessment_outcomes = list(assessment_scope_outcomes_dict.values())
 
         # Determine aggregate skill coverage status and summary
         status_res, summary = self._derive_coverage_status(
@@ -354,6 +407,7 @@ class CandidateSkillCoverageService:
             potential_matches_count=len(sorted_matches),
             claim_outcomes=claim_outcomes,
             source_outcomes=source_outcomes,
+            assessment_outcomes=assessment_outcomes,
         )
 
         return CandidateSkillCoverageItem(
@@ -369,6 +423,7 @@ class CandidateSkillCoverageService:
             potential_evidence_matches=sorted_matches,
             claim_outcomes=claim_outcomes,
             source_outcomes=source_outcomes,
+            assessment_outcomes=assessment_outcomes,
         )
 
     # -------------------------------------------------------------------------
@@ -383,14 +438,16 @@ class CandidateSkillCoverageService:
         potential_matches_count: int,
         claim_outcomes: list[ClaimScopeOutcome],
         source_outcomes: list[SourceScopeOutcome],
+        assessment_outcomes: list[AssessmentScopeOutcome] | None = None,
     ) -> tuple[CandidateSkillCoverageStatus, str]:
         """
         Derive aggregate status strictly using approved precedence rules:
-        - MIXED_VERIFICATION applies ONLY to conflicting claim-support evaluations.
-        - Supported claims alongside unavailable claims are NOT mixed.
-        - Source verification (e.g. SOURCE_EXISTENCE) is kept distinct from claim verification.
+        - MIXED_VERIFICATION applies when claim or assessment evaluations conflict.
+        - Supported outcomes alongside unavailable outcomes are NOT mixed.
+        - Source verification (e.g. SOURCE_EXISTENCE) is kept distinct from claim and assessment verification.
         - Inaccessible/revoked sources are never treated as negative candidate findings.
         """
+        assessment_outcomes = assessment_outcomes or []
         has_any_links = (
             claims_count > 0 or active_items_count > 0 or historical_items_count > 0
         )
@@ -407,8 +464,8 @@ class CandidateSkillCoverageService:
                 "(revoked, inaccessible, or errored) sources were excluded from active matching."
             )
 
-        # 1. Claim-level verification checks evaluated
-        if claim_outcomes:
+        # 1. Claim-level and assessment-level verification checks evaluated
+        if claim_outcomes or assessment_outcomes:
             supported_claims = [
                 co
                 for co in claim_outcomes
@@ -430,20 +487,61 @@ class CandidateSkillCoverageService:
                 if co.latest_outcome == VerificationOutcome.UNAVAILABLE
             ]
 
-            # Rule 1: MIXED_VERIFICATION applies strictly when independent claims conflict
-            if supported_claims and (contradicted_claims or inconclusive_claims):
+            supported_assessments = [
+                ao
+                for ao in assessment_outcomes
+                if ao.latest_outcome == VerificationOutcome.SUPPORTED
+            ]
+            contradicted_assessments = [
+                ao
+                for ao in assessment_outcomes
+                if ao.latest_outcome == VerificationOutcome.CONTRADICTED
+            ]
+            inconclusive_assessments = [
+                ao
+                for ao in assessment_outcomes
+                if ao.latest_outcome == VerificationOutcome.INCONCLUSIVE
+            ]
+            unavailable_assessments = [
+                ao
+                for ao in assessment_outcomes
+                if ao.latest_outcome == VerificationOutcome.UNAVAILABLE
+            ]
+
+            supported_count = len(supported_claims) + len(supported_assessments)
+            contradicted_count = len(contradicted_claims) + len(
+                contradicted_assessments
+            )
+            inconclusive_count = len(inconclusive_claims) + len(
+                inconclusive_assessments
+            )
+            unavailable_count = len(unavailable_claims) + len(unavailable_assessments)
+
+            # Rule 1: MIXED_VERIFICATION applies strictly when evaluated claim/assessment scopes conflict
+            if supported_count > 0 and (
+                contradicted_count > 0 or inconclusive_count > 0
+            ):
                 return (
                     CandidateSkillCoverageStatus.MIXED_VERIFICATION,
                     (
-                        "Independent claim-support evaluations yielded conflicting outcomes: "
-                        f"{len(supported_claims)} supported claim scope(s) exist alongside "
-                        f"{len(contradicted_claims)} contradicted and {len(inconclusive_claims)} inconclusive determination(s). "
+                        "Independent verification evaluations yielded conflicting outcomes: "
+                        f"{supported_count} supported scope(s) exist alongside "
+                        f"{contradicted_count} contradicted and {inconclusive_count} inconclusive determination(s). "
                         f"Scope outcomes are listed individually.{limitation_note}"
                     ),
                 )
 
-            # Rule 2: All evaluated claims contradicted
-            if contradicted_claims and not supported_claims:
+            # Rule 2: Contradicted without any supported scope
+            if contradicted_assessments and not supported_count:
+                return (
+                    CandidateSkillCoverageStatus.ASSESSMENT_CONTRADICTED,
+                    (
+                        "Evaluated assessment verification check(s) contradicted competence within the assessed task scope "
+                        f"({len(contradicted_assessments)} contradicted assessment scope(s)).{limitation_note}"
+                    ),
+                )
+
+            if contradicted_claims and not supported_count:
                 return (
                     CandidateSkillCoverageStatus.CLAIM_CONTRADICTED,
                     (
@@ -452,8 +550,22 @@ class CandidateSkillCoverageService:
                     ),
                 )
 
-            # Rule 3: All evaluated claims inconclusive
-            if inconclusive_claims and not supported_claims and not contradicted_claims:
+            # Rule 3: Inconclusive without any supported or contradicted scope
+            if (
+                inconclusive_assessments
+                and not supported_count
+                and not contradicted_count
+            ):
+                return (
+                    CandidateSkillCoverageStatus.ASSESSMENT_INCONCLUSIVE,
+                    (
+                        "Evaluated assessment verification check(s) yielded inconclusive determinations "
+                        f"({len(inconclusive_assessments)} inconclusive assessment scope(s)). "
+                        f"Assessment evidence neither confirmed nor refuted competence.{limitation_note}"
+                    ),
+                )
+
+            if inconclusive_claims and not supported_count and not contradicted_count:
                 return (
                     CandidateSkillCoverageStatus.CLAIM_INCONCLUSIVE,
                     (
@@ -462,13 +574,38 @@ class CandidateSkillCoverageService:
                     ),
                 )
 
-            # Rule 4: At least one claim supported
-            # Supported plus unavailable alone must NOT be classified as mixed or imply complete support.
+            # Rule 4: Supported (assessments take dedicated status; claims preserve CLAIM_SUPPORTED)
+            # Supported plus unavailable alone must NOT be classified as mixed or imply broad proficiency.
+            if supported_assessments:
+                claim_note = (
+                    f" Alongside {len(supported_claims)} supported claim scope(s)."
+                    if supported_claims
+                    else ""
+                )
+                unavail_note = (
+                    f" (Note: {unavailable_count} verification check(s) were unavailable due to access limitations)."
+                    if unavailable_count
+                    else ""
+                )
+                return (
+                    CandidateSkillCoverageStatus.ASSESSMENT_SUPPORTED,
+                    (
+                        "One or more assessment task evaluations demonstrated supported outcomes "
+                        f"({len(supported_assessments)} supported assessment scope(s)). "
+                        "Outcome reflects the evaluated assessment scope only; does not establish broad skill proficiency."
+                        f"{claim_note}{unavail_note}{limitation_note}"
+                    ),
+                )
+
             if supported_claims:
                 unavail_note = (
                     f" (Note: {len(unavailable_claims)} claim check(s) were unavailable due to access limitations)."
                     if unavailable_claims
-                    else ""
+                    else (
+                        f" (Note: {len(unavailable_assessments)} assessment check(s) were unavailable due to access limitations)."
+                        if unavailable_assessments
+                        else ""
+                    )
                 )
                 return (
                     CandidateSkillCoverageStatus.CLAIM_SUPPORTED,
@@ -479,13 +616,13 @@ class CandidateSkillCoverageService:
                     ),
                 )
 
-            # Rule 5: All claim checks returned UNAVAILABLE
-            if unavailable_claims and not supported_claims:
+            # Rule 5: All evaluated checks returned UNAVAILABLE
+            if unavailable_count > 0 and not supported_count:
                 return (
                     CandidateSkillCoverageStatus.EVIDENCE_UNAVAILABLE,
                     (
-                        "Claim-support verification check(s) returned UNAVAILABLE due to external host or authorization limitations "
-                        f"({len(unavailable_claims)} unavailable scope(s)). This is an access limitation, not a negative candidate finding.{limitation_note}"
+                        "Verification check(s) returned UNAVAILABLE due to external host or authorization limitations "
+                        f"({unavailable_count} unavailable scope(s)). This is an access limitation, not a negative candidate finding.{limitation_note}"
                     ),
                 )
 
@@ -568,15 +705,29 @@ class CandidateSkillCoverageService:
         return False
 
     @staticmethod
+    def _is_assessment_scope_check(vr: VerificationResult) -> bool:
+        """
+        Determine whether a VerificationResult targets an assessment evidence item scope.
+        """
+        return (
+            vr.verification_type == VerificationType.ASSESSMENT
+            and vr.candidate_claim_id is None
+        )
+
+    @staticmethod
     def _is_source_scope_check(vr: VerificationResult) -> bool:
         """
         Determine whether a VerificationResult targets a source scope.
         A check is a source scope check if it is of type SOURCE_EXISTENCE or
-        targets a source without a claim reference.
+        targets a source without a claim reference (excluding ASSESSMENT checks).
         """
         if vr.verification_type == VerificationType.SOURCE_EXISTENCE:
             return True
-        if vr.candidate_claim_id is None and vr.evidence_source_id is not None:
+        if (
+            vr.candidate_claim_id is None
+            and vr.evidence_source_id is not None
+            and vr.verification_type != VerificationType.ASSESSMENT
+        ):
             return True
         return False
 

@@ -102,6 +102,28 @@ class VerificationResultRepository(BaseRepository[VerificationResult]):
         result = self.db.execute(stmt).scalar_one_or_none()
         return result or 0
 
+    def get_assessment_result_for_item(
+        self, evidence_item_id: uuid.UUID
+    ) -> VerificationResult | None:
+        from app.models.verification_result import (
+            VerificationEvidence,
+            VerificationType,
+        )
+
+        return (
+            self.db.query(VerificationResult)
+            .join(
+                VerificationEvidence,
+                VerificationEvidence.verification_result_id == VerificationResult.id,
+            )
+            .filter(
+                VerificationEvidence.evidence_item_id == evidence_item_id,
+                VerificationResult.verification_type == VerificationType.ASSESSMENT,
+            )
+            .order_by(VerificationResult.checked_at.desc(), VerificationResult.id.asc())
+            .first()
+        )
+
     def update(
         self, db_obj: VerificationResult, update_data: dict[str, Any]
     ) -> VerificationResult:

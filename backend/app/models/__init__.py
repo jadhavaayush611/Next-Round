@@ -1,8 +1,30 @@
 from app.db.session import Base
+from app.models.assessment_attempt import AssessmentAttempt, AttemptStatus
+from app.models.assessment_definition import (
+    AssessmentDefinition,
+    AssessmentDifficulty,
+    AssessmentStatus,
+    AssessmentType,
+)
+from app.models.assessment_task import AssessmentTask, TaskType
 from app.models.candidate_claim import CandidateClaim, ClaimOrigin, ClaimType
 from app.models.candidate_profile import CandidateProfile
 from app.models.candidate_skill import CandidateSkill, CandidateSkillEvidence
 from app.models.candidate_target import CandidateTarget
+from app.models.competency import Competency, CompetencyDimension
+from app.models.evaluation import (
+    CriterionDetermination,
+    CriterionEvaluation,
+    EvaluationRun,
+    EvaluationRunStatus,
+    ManualCriterionReview,
+    ManualReview,
+    ManualReviewStatus,
+    ParticipationStatus,
+    ReviewAssignmentStatus,
+    TaskEvaluation,
+)
+from app.models.evaluation_rubric import EvaluationMode, EvaluationRubric
 from app.models.evidence_item import EvidenceItem, EvidenceType
 from app.models.evidence_source import (
     AccessMode,
@@ -19,6 +41,7 @@ from app.models.role_requirement import (
     RoleRequirement,
 )
 from app.models.skill import Skill
+from app.models.task_submission import TaskSubmission, TaskSubmissionStatus
 from app.models.user import User
 from app.models.verification_result import (
     VerificationEvidence,
@@ -56,4 +79,28 @@ __all__ = [
     "RequirementType",
     "RequirementImportance",
     "RequirementSourceType",
+    "Competency",
+    "CompetencyDimension",
+    "AssessmentDefinition",
+    "AssessmentType",
+    "AssessmentDifficulty",
+    "AssessmentStatus",
+    "AssessmentTask",
+    "TaskType",
+    "EvaluationRubric",
+    "EvaluationMode",
+    "AssessmentAttempt",
+    "AttemptStatus",
+    "TaskSubmission",
+    "TaskSubmissionStatus",
+    "EvaluationRun",
+    "EvaluationRunStatus",
+    "ParticipationStatus",
+    "ReviewAssignmentStatus",
+    "CriterionDetermination",
+    "ManualReviewStatus",
+    "TaskEvaluation",
+    "CriterionEvaluation",
+    "ManualReview",
+    "ManualCriterionReview",
 ]

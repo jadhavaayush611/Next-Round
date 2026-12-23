@@ -8,9 +8,11 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.session import Base
 
 if TYPE_CHECKING:
+    from app.models.assessment_attempt import AssessmentAttempt
     from app.models.candidate_claim import CandidateClaim
     from app.models.candidate_profile import CandidateProfile
     from app.models.candidate_skill import CandidateSkill
+    from app.models.evaluation import ManualReview
     from app.models.evidence_source import EvidenceSource
     from app.models.resume import Resume
 
@@ -60,6 +62,16 @@ class User(Base):
     candidate_skills: Mapped[list["CandidateSkill"]] = relationship(
         "CandidateSkill",
         back_populates="user",
+        cascade="all, delete-orphan",
+    )
+    assessment_attempts: Mapped[list["AssessmentAttempt"]] = relationship(
+        "AssessmentAttempt",
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
+    manual_reviews: Mapped[list["ManualReview"]] = relationship(
+        "ManualReview",
+        back_populates="reviewer",
         cascade="all, delete-orphan",
     )
 

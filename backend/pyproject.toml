@@ -21,3 +21,8 @@ python_version = "3.12"
 strict = true
 ignore_missing_imports = true
 exclude = ["migrations"]
+
+[tool.pytest.ini_options]
+markers = [
+    "postgres: marks tests requiring a live PostgreSQL instance",
+]

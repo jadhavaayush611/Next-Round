@@ -29,6 +29,7 @@ from app.schemas.role_gap_analysis import (
     ScopeOutcome,
     SupportingRecords,
 )
+from app.services.assessment_evidence_scope import get_current_assessment_item_ids
 
 
 class RoleGapAnalysisService:
@@ -97,16 +98,30 @@ class RoleGapAnalysisService:
     @staticmethod
     def _get_scoped_verification_groups(
         verification_results: list[VerificationResult],
+        vr_item_map: dict[uuid.UUID, uuid.UUID] | None = None,
     ) -> dict[tuple[str, uuid.UUID], list[VerificationResult]]:
         """
         Group verification results by specific evaluated scope.
         Preserves all historical records for auditability while preventing obsolete checks
         from overriding newer determinations for the same scope.
+        Linked ASSESSMENT checks are scoped per EvidenceItem so multiple tasks in one
+        assessment attempt never overwrite each other.
         """
         scoped_groups: dict[tuple[str, uuid.UUID], list[VerificationResult]] = {}
         for vr in verification_results:
             if vr.candidate_claim_id is not None:
                 scope_key = ("claim", vr.candidate_claim_id)
+            elif (
+                vr.verification_type == VerificationType.ASSESSMENT
+                and vr_item_map is not None
+                and vr.id in vr_item_map
+            ):
+                scope_key = ("evidence_item", vr_item_map[vr.id])
+            elif (
+                vr.verification_type == VerificationType.ASSESSMENT
+                and vr.evidence_items
+            ):
+                scope_key = ("evidence_item", vr.evidence_items[0].id)
             elif vr.evidence_source_id is not None:
                 scope_key = ("source", vr.evidence_source_id)
             else:
@@ -147,7 +162,10 @@ class RoleGapAnalysisService:
         return outcomes, latest_results
 
     def _analyze_requirement(
-        self, user: User, req: RoleRequirement
+        self,
+        user: User,
+        req: RoleRequirement,
+        current_item_ids: set[uuid.UUID] | None = None,
     ) -> RoleGapRequirementItem:
         """
         Deterministically evaluate a single role requirement against the candidate's records.
@@ -193,6 +211,14 @@ class RoleGapAnalysisService:
             )
 
         # 3. Gather linked claims, evidence items, evidence sources, and verification results
+        if current_item_ids is None:
+            skill_items = [
+                link.evidence_item
+                for link in candidate_skill.evidence_links
+                if link.evidence_item is not None
+            ]
+            current_item_ids = get_current_assessment_item_ids(self.db, skill_items)
+
         candidate_skill_id = candidate_skill.id
         claim_ids: list[uuid.UUID] = []
         evidence_item_ids: list[uuid.UUID] = []
@@ -201,6 +227,9 @@ class RoleGapAnalysisService:
 
         evidence_sources: list[EvidenceSource] = []
         verification_results: list[VerificationResult] = []
+        seen_vr_ids: set[uuid.UUID] = set()
+        available_vr_ids: set[uuid.UUID] = set()
+        vr_item_map: dict[uuid.UUID, uuid.UUID] = {}
         assessment_items: list[EvidenceItem] = []
 
         for link in candidate_skill.evidence_links:
@@ -210,8 +239,17 @@ class RoleGapAnalysisService:
                     claim_ids.append(claim.id)
                     if claim.verification_results:
                         for vr in claim.verification_results:
-                            verification_result_ids.append(vr.id)
-                            verification_results.append(vr)
+                            if (
+                                vr.evidence_source_id is None
+                                or vr.evidence_source is None
+                                or vr.evidence_source.access_status
+                                == EvidenceSourceStatus.AVAILABLE
+                            ):
+                                available_vr_ids.add(vr.id)
+                            if vr.id not in seen_vr_ids:
+                                seen_vr_ids.add(vr.id)
+                                verification_result_ids.append(vr.id)
+                                verification_results.append(vr)
             elif link.evidence_item_id:
                 item = link.evidence_item
                 if (
@@ -219,20 +257,49 @@ class RoleGapAnalysisService:
                     and item.evidence_source
                     and item.evidence_source.user_id == user.id
                 ):
+                    if item.id not in current_item_ids:
+                        continue
+                    is_source_available = (
+                        item.evidence_source.access_status
+                        == EvidenceSourceStatus.AVAILABLE
+                    )
                     evidence_item_ids.append(item.id)
                     if item.evidence_type == EvidenceType.ASSESSMENT_RESULT:
                         assessment_items.append(item)
+                    if item.verification_results:
+                        for vr in item.verification_results:
+                            vr_item_map.setdefault(vr.id, item.id)
+                            if is_source_available:
+                                available_vr_ids.add(vr.id)
+                            if vr.id not in seen_vr_ids:
+                                seen_vr_ids.add(vr.id)
+                                verification_result_ids.append(vr.id)
+                                verification_results.append(vr)
                     if item.evidence_source_id:
                         evidence_source_ids.append(item.evidence_source_id)
                         evidence_sources.append(item.evidence_source)
                         if item.evidence_source.verification_results:
                             for vr in item.evidence_source.verification_results:
-                                verification_result_ids.append(vr.id)
-                                verification_results.append(vr)
-                    if item.verification_results:
-                        for vr in item.verification_results:
-                            verification_result_ids.append(vr.id)
-                            verification_results.append(vr)
+                                linked_item_ids = {
+                                    ei.id for ei in (vr.evidence_items or [])
+                                }
+                                # Unlinked ASSESSMENT results must never be inferred from a shared source
+                                if (
+                                    vr.verification_type == VerificationType.ASSESSMENT
+                                    and not linked_item_ids
+                                ):
+                                    continue
+                                # Exclude verification results explicitly linked to a different EvidenceItem
+                                if linked_item_ids and item.id not in linked_item_ids:
+                                    continue
+                                if item.id in linked_item_ids:
+                                    vr_item_map.setdefault(vr.id, item.id)
+                                if is_source_available:
+                                    available_vr_ids.add(vr.id)
+                                if vr.id not in seen_vr_ids:
+                                    seen_vr_ids.add(vr.id)
+                                    verification_result_ids.append(vr.id)
+                                    verification_results.append(vr)
 
         # Deduplicate IDs preserving order
         claim_ids = list(dict.fromkeys(claim_ids))
@@ -295,12 +362,7 @@ class RoleGapAnalysisService:
         unavailable_sources = [
             s
             for s in evidence_sources
-            if s.access_status
-            in (
-                EvidenceSourceStatus.INACCESSIBLE,
-                EvidenceSourceStatus.REVOKED,
-                EvidenceSourceStatus.ERROR,
-            )
+            if s.access_status != EvidenceSourceStatus.AVAILABLE
         ]
 
         # 6. Unverified evidence handling (when no verification checks were performed)
@@ -332,24 +394,33 @@ class RoleGapAnalysisService:
             )
 
         # 7. Evaluate latest verification result per distinct target scope
-        scoped_groups = self._get_scoped_verification_groups(verification_results)
+        scoped_groups = self._get_scoped_verification_groups(
+            verification_results, vr_item_map=vr_item_map
+        )
         scope_outcomes, latest_results = self._build_scope_outcomes(scoped_groups)
+        active_latest_results = [
+            vr for vr in latest_results if vr.id in available_vr_ids
+        ]
 
         contradicted_results = [
             vr
-            for vr in latest_results
+            for vr in active_latest_results
             if vr.outcome == VerificationOutcome.CONTRADICTED
         ]
         inconclusive_results = [
             vr
-            for vr in latest_results
+            for vr in active_latest_results
             if vr.outcome == VerificationOutcome.INCONCLUSIVE
         ]
         supported_results = [
-            vr for vr in latest_results if vr.outcome == VerificationOutcome.SUPPORTED
+            vr
+            for vr in active_latest_results
+            if vr.outcome == VerificationOutcome.SUPPORTED
         ]
         unavailable_results = [
-            vr for vr in latest_results if vr.outcome == VerificationOutcome.UNAVAILABLE
+            vr
+            for vr in active_latest_results
+            if vr.outcome == VerificationOutcome.UNAVAILABLE
         ]
 
         # 8. Check for Mixed Verification Outcomes across Scopes
@@ -462,12 +533,7 @@ class RoleGapAnalysisService:
                 )
 
             has_inaccessible_source = any(
-                s.access_status
-                in (
-                    EvidenceSourceStatus.INACCESSIBLE,
-                    EvidenceSourceStatus.REVOKED,
-                    EvidenceSourceStatus.ERROR,
-                )
+                s.access_status != EvidenceSourceStatus.AVAILABLE
                 for s in evidence_sources
             )
             note = (
@@ -541,11 +607,22 @@ class RoleGapAnalysisService:
         target = self._get_validated_target(user, target_id)
         requirements = self.requirement_repo.list_by_target(target.id)
 
+        user_candidate_skills = list(self.candidate_skill_repo.list_by_user(user.id))
+        all_evidence_items: list[EvidenceItem] = [
+            link.evidence_item
+            for cs in user_candidate_skills
+            for link in cs.evidence_links
+            if link.evidence_item is not None
+        ]
+        current_item_ids = get_current_assessment_item_ids(self.db, all_evidence_items)
+
         items: list[RoleGapRequirementItem] = []
         status_summary: dict[str, int] = {s.value: 0 for s in GapAnalysisStatus}
 
         for req in requirements:
-            item = self._analyze_requirement(user, req)
+            item = self._analyze_requirement(
+                user, req, current_item_ids=current_item_ids
+            )
             items.append(item)
             status_summary[item.status.value] += 1
 

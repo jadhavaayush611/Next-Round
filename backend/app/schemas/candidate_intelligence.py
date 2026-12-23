@@ -7,6 +7,7 @@ from app.models.evidence_source import EvidenceSourceStatus, EvidenceSourceType
 from app.models.resume_parse import ParseStatus
 from app.models.role_requirement import RequirementImportance, RequirementType
 from app.schemas.candidate_skill_coverage import CandidateSkillCoverageStatus
+from app.schemas.recommendation import RecommendationItem
 from app.schemas.role_gap_analysis import GapAnalysisStatus
 
 
@@ -153,10 +154,26 @@ class TargetAlignmentOverview(BaseModel):
     requirements: list[TargetRequirementAlignmentItem] = Field(default_factory=list)
 
 
+class RecommendationsOverview(BaseModel):
+    """
+    Bounded deterministic preview of active recommendations for the active target.
+    `total_active_recommendations` and `category_summary` cover the complete active
+    recommendation population, while `top_recommendations` is a bounded preview slice
+    using the same deterministic ordering as the dedicated recommendations endpoint.
+    """
+
+    model_config = ConfigDict(from_attributes=True)
+
+    total_active_recommendations: int
+    category_summary: dict[str, int]
+    top_recommendations: list[RecommendationItem] = Field(default_factory=list)
+
+
 class CandidateIntelligenceOverviewResponse(BaseModel):
     """
     Deterministic, candidate-scoped, read-only intelligence integration report.
-    Consolidates profile, target, resume provenance, sources, skill coverage, and target alignment.
+    Consolidates profile, target, resume provenance, sources, skill coverage,
+    target alignment, and bounded active-target recommendations.
     Disclaims all inferred proficiency and readiness scoring.
     """
 
@@ -168,4 +185,5 @@ class CandidateIntelligenceOverviewResponse(BaseModel):
     evidence_sources: EvidenceSourcesOverview
     skill_coverage: SkillCoverageOverview
     target_alignment: TargetAlignmentOverview | None = None
+    recommendations: RecommendationsOverview | None = None
     audit_disclaimers: list[str] = Field(default_factory=list)

@@ -279,8 +279,12 @@ def test_complete_candidate_intelligence_overview(db: Session) -> None:
     parsed resume, verified and unverified skills, and external evidence sources.
     """
     user = create_user(db, "complete")
-    profile = create_profile(db, user, graduation_year=2023, preferred_locations=["Remote"])
-    target = create_target(db, profile, role_title="Senior Python Backend Engineer", company="Acme Corp")
+    profile = create_profile(
+        db, user, graduation_year=2023, preferred_locations=["Remote"]
+    )
+    target = create_target(
+        db, profile, role_title="Senior Python Backend Engineer", company="Acme Corp"
+    )
 
     # Skills: Python (target-required), Go (target-required), Docker (not in target)
     s_py = create_skill(db, "Python")
@@ -290,7 +294,13 @@ def test_complete_candidate_intelligence_overview(db: Session) -> None:
     # Requirements on target: Python (mapped), Go (mapped), AWS (unmapped)
     create_requirement(db, target, "Expert Python development", skill=s_py)
     create_requirement(db, target, "Go concurrency experience", skill=s_go)
-    create_requirement(db, target, "Cloud architecture with AWS", skill=None, req_type=RequirementType.QUALIFICATION)
+    create_requirement(
+        db,
+        target,
+        "Cloud architecture with AWS",
+        skill=None,
+        req_type=RequirementType.QUALIFICATION,
+    )
 
     # Resume & Parse
     resume, parse = create_resume_with_parse(db, user, version=1)
@@ -319,8 +329,19 @@ def test_complete_candidate_intelligence_overview(db: Session) -> None:
     create_candidate_skill(db, user, s_doc)  # No claims/evidence -> NO_EVIDENCE
 
     # Evidence sources: 1 GitHub (available), 1 Portfolio (revoked)
-    create_source(db, user, "https://github.com/complete-user/backend-repo", access_status=EvidenceSourceStatus.AVAILABLE)
-    create_source(db, user, "https://portfolio.me/complete-user", source_type=EvidenceSourceType.PORTFOLIO, access_status=EvidenceSourceStatus.REVOKED)
+    create_source(
+        db,
+        user,
+        "https://github.com/complete-user/backend-repo",
+        access_status=EvidenceSourceStatus.AVAILABLE,
+    )
+    create_source(
+        db,
+        user,
+        "https://portfolio.me/complete-user",
+        source_type=EvidenceSourceType.PORTFOLIO,
+        access_status=EvidenceSourceStatus.REVOKED,
+    )
 
     service = CandidateIntelligenceService(db)
     overview = service.get_intelligence_overview(user)
@@ -371,7 +392,9 @@ def test_complete_candidate_intelligence_overview(db: Session) -> None:
     assert overview.skill_coverage.status_summary["NO_EVIDENCE"] == 1
 
     # Python is required by target; Docker is not
-    skills_by_name = {s.canonical_name: s for s in overview.skill_coverage.skills_preview}
+    skills_by_name = {
+        s.canonical_name: s for s in overview.skill_coverage.skills_preview
+    }
     assert skills_by_name["Python"].is_required_by_active_target is True
     assert skills_by_name["Docker"].is_required_by_active_target is False
 
@@ -402,7 +425,9 @@ def test_candidate_without_profile(db: Session) -> None:
     assert overview.evidence_sources.total_sources == 1
     assert overview.skill_coverage.total_skills_evaluated == 1
     assert overview.skill_coverage.skills_preview[0].canonical_name == "Rust"
-    assert overview.skill_coverage.skills_preview[0].is_required_by_active_target is False
+    assert (
+        overview.skill_coverage.skills_preview[0].is_required_by_active_target is False
+    )
 
     # Confirm no profile was silently created in database
     db_profile = db.query(CandidateProfile).filter_by(user_id=user.id).first()
@@ -430,7 +455,9 @@ def test_candidate_with_profile_but_no_active_target(db: Session) -> None:
     assert overview.profile.active_target is None
     assert overview.target_alignment is None
     assert overview.skill_coverage.total_skills_evaluated == 1
-    assert overview.skill_coverage.skills_preview[0].is_required_by_active_target is False
+    assert (
+        overview.skill_coverage.skills_preview[0].is_required_by_active_target is False
+    )
 
 
 def test_candidate_with_no_resumes_or_parses(db: Session) -> None:
@@ -453,7 +480,9 @@ def test_candidate_with_resume_but_failed_parse(db: Session) -> None:
     """
     user = create_user(db, "failed_parse")
     create_profile(db, user)
-    resume, parse = create_resume_with_parse(db, user, version=1, status=ParseStatus.FAILED)
+    resume, parse = create_resume_with_parse(
+        db, user, version=1, status=ParseStatus.FAILED
+    )
 
     # User declared a claim manually
     create_claim(db, user, "Self-taught Python", origin=ClaimOrigin.USER_DECLARED)
@@ -487,12 +516,33 @@ def test_historical_resume_claims_versus_latest_parse_claims(db: Session) -> Non
 
     # Resume v1 with parse snapshot 1
     _r1, p1 = create_resume_with_parse(db, user, version=1, status=ParseStatus.READY)
-    create_claim(db, user, "v1 Python", origin=ClaimOrigin.RESUME, resume_parse_id=p1.id, canonical_path="/exp/0")
-    create_claim(db, user, "v1 Django", origin=ClaimOrigin.RESUME, resume_parse_id=p1.id, canonical_path="/exp/1")
+    create_claim(
+        db,
+        user,
+        "v1 Python",
+        origin=ClaimOrigin.RESUME,
+        resume_parse_id=p1.id,
+        canonical_path="/exp/0",
+    )
+    create_claim(
+        db,
+        user,
+        "v1 Django",
+        origin=ClaimOrigin.RESUME,
+        resume_parse_id=p1.id,
+        canonical_path="/exp/1",
+    )
 
     # Resume v2 with parse snapshot 2
     r2, p2 = create_resume_with_parse(db, user, version=2, status=ParseStatus.READY)
-    create_claim(db, user, "v2 FastAPI", origin=ClaimOrigin.RESUME, resume_parse_id=p2.id, canonical_path="/exp/0")
+    create_claim(
+        db,
+        user,
+        "v2 FastAPI",
+        origin=ClaimOrigin.RESUME,
+        resume_parse_id=p2.id,
+        canonical_path="/exp/0",
+    )
 
     # User-declared claim
     create_claim(db, user, "User declared Kubernetes", origin=ClaimOrigin.USER_DECLARED)
@@ -531,7 +581,9 @@ def test_full_population_skill_counts_with_preview_pagination(db: Session) -> No
         skill = create_skill(db, f"TechSkill_{i}")
         if i < 2:
             claim = create_claim(db, user, f"Claim for TechSkill_{i}")
-            create_verification_result(db, claim=claim, outcome=VerificationOutcome.SUPPORTED)
+            create_verification_result(
+                db, claim=claim, outcome=VerificationOutcome.SUPPORTED
+            )
             create_candidate_skill(db, user, skill, claims=[claim])
         elif i < 4:
             src = create_source(db, user, f"https://github.com/paging/repo_{i}")
@@ -675,7 +727,9 @@ def test_more_than_50_evidence_sources_counted_accurately(db: Session) -> None:
     user = create_user(db, "large_sources")
     # Register 60 sources: 40 AVAILABLE, 20 REVOKED
     for i in range(60):
-        status = EvidenceSourceStatus.AVAILABLE if i < 40 else EvidenceSourceStatus.REVOKED
+        status = (
+            EvidenceSourceStatus.AVAILABLE if i < 40 else EvidenceSourceStatus.REVOKED
+        )
         create_source(
             db,
             user,
@@ -700,9 +754,19 @@ def test_malformed_and_unusual_source_uris(db: Session) -> None:
     # 1. Invalid scheme/URI
     create_source(db, user, "not-a-valid-url", source_type=EvidenceSourceType.OTHER)
     # 2. URI with userinfo credentials and port
-    create_source(db, user, "https://user:password@gitlab.com:8443/org/repo.git", source_type=EvidenceSourceType.OTHER)
+    create_source(
+        db,
+        user,
+        "https://user:password@gitlab.com:8443/org/repo.git",
+        source_type=EvidenceSourceType.OTHER,
+    )
     # 3. URI with percent-encoded characters and spaces
-    create_source(db, user, "https://github.com/candidate%20org/special-repo%2Fname", source_type=EvidenceSourceType.GITHUB_REPOSITORY)
+    create_source(
+        db,
+        user,
+        "https://github.com/candidate%20org/special-repo%2Fname",
+        source_type=EvidenceSourceType.GITHUB_REPOSITORY,
+    )
 
     service = CandidateIntelligenceService(db)
     overview = service.get_intelligence_overview(user)
@@ -733,3 +797,428 @@ def test_read_only_invariance_no_session_mutations(db: Session) -> None:
     assert len(db.dirty) == 0
     assert len(db.new) == 0
     assert len(db.deleted) == 0
+
+
+def test_overview_integrates_projected_assessment_outcomes_and_sanitizes_uri(
+    db: Session,
+) -> None:
+    """CandidateIntelligenceService passes through ASSESSMENT_SUPPORTED/CONTRADICTED and SUPPORTED_EVIDENCE with sanitized URI."""
+    from datetime import UTC, datetime
+
+    from app.models.assessment_attempt import AssessmentAttempt, AttemptStatus
+    from app.models.assessment_definition import (
+        AssessmentDefinition,
+        AssessmentDifficulty,
+        AssessmentStatus,
+        AssessmentType,
+    )
+    from app.models.assessment_task import AssessmentTask, TaskType
+    from app.models.competency import Competency, CompetencyDimension
+    from app.models.evaluation import (
+        CriterionDetermination,
+        CriterionEvaluation,
+        EvaluationRun,
+        EvaluationRunStatus,
+        ParticipationStatus,
+        TaskEvaluation,
+    )
+    from app.models.evaluation_rubric import EvaluationMode, EvaluationRubric
+    from app.schemas.candidate_skill_coverage import CandidateSkillCoverageStatus
+    from app.schemas.role_gap_analysis import GapAnalysisStatus
+    from app.services.assessment_evidence_projection_service import (
+        AssessmentEvidenceProjectionService,
+    )
+
+    user = create_user(db, "intel_assess")
+    profile = create_profile(db, user)
+    target = create_target(db, profile, role_title="Backend Engineer")
+
+    skill_py = Skill(canonical_name="Python", category="Language", aliases=[])
+    skill_sql = Skill(canonical_name="SQL", category="Database", aliases=[])
+    db.add_all([skill_py, skill_sql])
+    db.flush()
+
+    db.add_all(
+        [
+            RoleRequirement(
+                candidate_target_id=target.id,
+                skill_id=skill_py.id,
+                requirement_text="Python assessment",
+                requirement_type=RequirementType.QUALIFICATION,
+                importance=RequirementImportance.REQUIRED,
+                source_type=RequirementSourceType.JOB_DESCRIPTION,
+            ),
+            RoleRequirement(
+                candidate_target_id=target.id,
+                skill_id=skill_sql.id,
+                requirement_text="SQL query tuning",
+                requirement_type=RequirementType.SKILL,
+                importance=RequirementImportance.REQUIRED,
+                source_type=RequirementSourceType.JOB_DESCRIPTION,
+            ),
+        ]
+    )
+    db.flush()
+
+    definition = AssessmentDefinition(
+        identifier="intel-assess-def",
+        version=1,
+        title="Intel Assessment",
+        description="Assessment for intelligence overview test.",
+        assessment_type=AssessmentType.CONCEPTUAL_KNOWLEDGE,
+        difficulty=AssessmentDifficulty.INTERMEDIATE,
+        duration_minutes=30,
+        status=AssessmentStatus.PUBLISHED,
+    )
+    db.add(definition)
+    db.flush()
+
+    attempt = AssessmentAttempt(
+        user_id=user.id,
+        assessment_definition_id=definition.id,
+        status=AttemptStatus.EVALUATED,
+        attempt_number=1,
+        started_at=datetime.now(UTC),
+        submitted_at=datetime.now(UTC),
+    )
+    db.add(attempt)
+    db.flush()
+
+    run = EvaluationRun(
+        attempt_id=attempt.id,
+        assessment_definition_id=definition.id,
+        run_number=1,
+        status=EvaluationRunStatus.COMPLETED,
+        evaluator_name="standard_assessment_evaluator",
+        evaluator_version="v1.0.0",
+        schema_version=1,
+        rubric_snapshot_hash="irh-1",
+        submission_snapshot_hash="ish-1",
+        completed_at=datetime.now(UTC),
+    )
+    db.add(run)
+    db.flush()
+
+    for idx, (sk, det) in enumerate(
+        [
+            (skill_py, CriterionDetermination.MET),
+            (skill_sql, CriterionDetermination.NOT_MET),
+        ]
+    ):
+        comp = Competency(
+            identifier=f"intel-comp-{idx}",
+            name=f"IntelComp {idx}",
+            description="Competency for intelligence overview.",
+            dimension=CompetencyDimension.KNOWLEDGE,
+            skill_id=sk.id,
+        )
+        db.add(comp)
+        db.flush()
+        task = AssessmentTask(
+            assessment_definition_id=definition.id,
+            competency_id=comp.id,
+            identifier=f"intel-task-{idx}",
+            order_index=idx,
+            task_type=TaskType.MULTIPLE_CHOICE,
+            title=f"Intel Task {idx}",
+            prompt=f"Prompt {idx}",
+            payload={},
+            task_metadata={},
+        )
+        db.add(task)
+        db.flush()
+        criteria = [{"id": "c1", "name": "C1", "description": "D"}]
+        db.add(
+            EvaluationRubric(
+                task_id=task.id,
+                evaluation_mode=EvaluationMode.AUTOMATED,
+                criteria=criteria,
+                rubric_metadata={},
+            )
+        )
+        te = TaskEvaluation(
+            evaluation_run_id=run.id,
+            attempt_id=attempt.id,
+            task_id=task.id,
+            assessment_definition_id=definition.id,
+            participation_status=ParticipationStatus.ATTEMPTED,
+            evaluation_mode=EvaluationMode.AUTOMATED,
+            is_automated_complete=True,
+            is_manual_complete=True,
+            task_payload_snapshot={},
+            rubric_criteria_snapshot=criteria,
+            rubric_metadata_snapshot={},
+            submission_payload_snapshot={"selected_option_ids": ["o1"]},
+            evaluator_version="v1.0.0",
+            schema_version=1,
+        )
+        db.add(te)
+        db.flush()
+        db.add(
+            CriterionEvaluation(
+                task_evaluation_id=te.id,
+                criterion_id="c1",
+                determination=det,
+                rationale="Intel rationale",
+                is_final=True,
+            )
+        )
+    db.flush()
+
+    AssessmentEvidenceProjectionService(db).project_completed_run(run.id)
+    db.flush()
+
+    overview = CandidateIntelligenceService(db).get_intelligence_overview(user)
+
+    # EvidenceSource URI sanitized for ASSESSMENT
+    assess_sources = [
+        s
+        for s in overview.evidence_sources.sources
+        if s.source_type == EvidenceSourceType.ASSESSMENT
+    ]
+    assert len(assess_sources) == 1
+    assert assess_sources[0].source_host == "assessments"
+    assert assess_sources[0].source_path == "attempts"
+
+    # Skill coverage statuses passed through
+    cov_by_skill = {s.canonical_name: s for s in overview.skill_coverage.skills_preview}
+    assert (
+        cov_by_skill["Python"].coverage_status
+        == CandidateSkillCoverageStatus.ASSESSMENT_SUPPORTED
+    )
+    assert (
+        cov_by_skill["SQL"].coverage_status
+        == CandidateSkillCoverageStatus.ASSESSMENT_CONTRADICTED
+    )
+
+    # Role gap statuses passed through
+    assert overview.target_alignment is not None
+    gap_by_skill = {
+        r.canonical_skill_name: r for r in overview.target_alignment.requirements
+    }
+    assert gap_by_skill["Python"].gap_status == GapAnalysisStatus.SUPPORTED_EVIDENCE
+    assert gap_by_skill["SQL"].gap_status == GapAnalysisStatus.CONTRADICTED_VERIFICATION
+
+
+def test_intelligence_overview_reflects_latest_completed_run_and_source_availability(
+    db: Session,
+) -> None:
+    """
+    Verifies CandidateIntelligenceService overview:
+    - Superseded Run #1 (NOT_MET) is replaced by Run #2 (MET) for Python.
+    - REVOKED assessment source for SQL yields EVIDENCE_UNAVAILABLE / UNAVAILABLE_EVIDENCE
+      rather than CONTRADICTED_VERIFICATION.
+    """
+    from app.models.assessment_attempt import AssessmentAttempt, AttemptStatus
+    from app.models.assessment_definition import (
+        AssessmentDefinition,
+        AssessmentDifficulty,
+        AssessmentStatus,
+        AssessmentType,
+    )
+    from app.models.assessment_task import AssessmentTask, TaskType
+    from app.models.competency import Competency, CompetencyDimension
+    from app.models.evaluation import (
+        CriterionDetermination,
+        CriterionEvaluation,
+        EvaluationRun,
+        EvaluationRunStatus,
+        ParticipationStatus,
+        TaskEvaluation,
+    )
+    from app.models.evaluation_rubric import EvaluationMode, EvaluationRubric
+    from app.schemas.candidate_skill_coverage import CandidateSkillCoverageStatus
+    from app.schemas.role_gap_analysis import GapAnalysisStatus
+    from app.services.assessment_evidence_projection_service import (
+        AssessmentEvidenceProjectionService,
+    )
+
+    user = create_user(db, prefix="intel_scope")
+    profile = create_profile(db, user)
+    target = create_target(db, profile)
+    skill_py = create_skill(db, "Python")
+    skill_sql = create_skill(db, "SQL")
+    create_requirement(db, target, "Python", skill=skill_py)
+    create_requirement(db, target, "SQL", skill=skill_sql)
+
+    definition = AssessmentDefinition(
+        identifier=f"intel-scope-{uuid.uuid4().hex[:6]}",
+        version=1,
+        title="Intel Scope",
+        description="Scope test",
+        assessment_type=AssessmentType.CONCEPTUAL_KNOWLEDGE,
+        difficulty=AssessmentDifficulty.BEGINNER,
+        status=AssessmentStatus.PUBLISHED,
+    )
+    db.add(definition)
+    db.flush()
+
+    def _make_task(sk: Skill, idx: int) -> AssessmentTask:
+        comp = Competency(
+            identifier=f"intel-sc-comp-{idx}-{uuid.uuid4().hex[:4]}",
+            name=f"Comp {idx}",
+            description="D",
+            dimension=CompetencyDimension.KNOWLEDGE,
+            skill_id=sk.id,
+        )
+        db.add(comp)
+        db.flush()
+        task = AssessmentTask(
+            assessment_definition_id=definition.id,
+            competency_id=comp.id,
+            identifier=f"intel-sc-t-{idx}",
+            order_index=idx,
+            task_type=TaskType.MULTIPLE_CHOICE,
+            title=f"T {idx}",
+            prompt="P",
+            payload={},
+            task_metadata={},
+        )
+        db.add(task)
+        db.flush()
+        db.add(
+            EvaluationRubric(
+                task_id=task.id,
+                evaluation_mode=EvaluationMode.AUTOMATED,
+                criteria=[{"id": "c1", "name": "C1", "description": "D"}],
+                rubric_metadata={},
+            )
+        )
+        db.flush()
+        return task
+
+    task_py = _make_task(skill_py, 0)
+    task_sql = _make_task(skill_sql, 1)
+
+    # Attempt 1 (Python): Run #1 NOT_MET, then Run #2 MET
+    att_py = AssessmentAttempt(
+        user_id=user.id,
+        assessment_definition_id=definition.id,
+        status=AttemptStatus.EVALUATED,
+        attempt_number=1,
+    )
+    db.add(att_py)
+    db.flush()
+    for run_no, det in [
+        (1, CriterionDetermination.NOT_MET),
+        (2, CriterionDetermination.MET),
+    ]:
+        r = EvaluationRun(
+            attempt_id=att_py.id,
+            assessment_definition_id=definition.id,
+            run_number=run_no,
+            status=EvaluationRunStatus.COMPLETED,
+            evaluator_name="standard_assessment_evaluator",
+            evaluator_version="v1.0.0",
+            schema_version=1,
+            rubric_snapshot_hash=f"r-{run_no}",
+            submission_snapshot_hash=f"s-{run_no}",
+            completed_at=datetime.now(UTC),
+        )
+        db.add(r)
+        db.flush()
+        te = TaskEvaluation(
+            evaluation_run_id=r.id,
+            attempt_id=att_py.id,
+            task_id=task_py.id,
+            assessment_definition_id=definition.id,
+            participation_status=ParticipationStatus.ATTEMPTED,
+            evaluation_mode=EvaluationMode.AUTOMATED,
+            is_automated_complete=True,
+            is_manual_complete=True,
+            task_payload_snapshot={},
+            rubric_criteria_snapshot=[{"id": "c1", "name": "C1", "description": "D"}],
+            rubric_metadata_snapshot={},
+            submission_payload_snapshot={"selected_option_ids": ["o1"]},
+            evaluator_version="v1.0.0",
+            schema_version=1,
+        )
+        db.add(te)
+        db.flush()
+        db.add(
+            CriterionEvaluation(
+                task_evaluation_id=te.id,
+                criterion_id="c1",
+                determination=det,
+                rationale="R",
+                is_final=True,
+            )
+        )
+        db.flush()
+        AssessmentEvidenceProjectionService(db).project_completed_run(r.id)
+        db.flush()
+
+    # Attempt 2 (SQL): NOT_MET, then source REVOKED
+    att_sql = AssessmentAttempt(
+        user_id=user.id,
+        assessment_definition_id=definition.id,
+        status=AttemptStatus.EVALUATED,
+        attempt_number=2,
+    )
+    db.add(att_sql)
+    db.flush()
+    r_sql = EvaluationRun(
+        attempt_id=att_sql.id,
+        assessment_definition_id=definition.id,
+        run_number=1,
+        status=EvaluationRunStatus.COMPLETED,
+        evaluator_name="standard_assessment_evaluator",
+        evaluator_version="v1.0.0",
+        schema_version=1,
+        rubric_snapshot_hash="r-sql",
+        submission_snapshot_hash="s-sql",
+        completed_at=datetime.now(UTC),
+    )
+    db.add(r_sql)
+    db.flush()
+    te_sql = TaskEvaluation(
+        evaluation_run_id=r_sql.id,
+        attempt_id=att_sql.id,
+        task_id=task_sql.id,
+        assessment_definition_id=definition.id,
+        participation_status=ParticipationStatus.ATTEMPTED,
+        evaluation_mode=EvaluationMode.AUTOMATED,
+        is_automated_complete=True,
+        is_manual_complete=True,
+        task_payload_snapshot={},
+        rubric_criteria_snapshot=[{"id": "c1", "name": "C1", "description": "D"}],
+        rubric_metadata_snapshot={},
+        submission_payload_snapshot={"selected_option_ids": ["o1"]},
+        evaluator_version="v1.0.0",
+        schema_version=1,
+    )
+    db.add(te_sql)
+    db.flush()
+    db.add(
+        CriterionEvaluation(
+            task_evaluation_id=te_sql.id,
+            criterion_id="c1",
+            determination=CriterionDetermination.NOT_MET,
+            rationale="R",
+            is_final=True,
+        )
+    )
+    db.flush()
+    proj_sql = AssessmentEvidenceProjectionService(db).project_completed_run(r_sql.id)
+    sql_src = db.get(EvidenceSource, proj_sql.evidence_source_id)
+    assert sql_src is not None
+    sql_src.access_status = EvidenceSourceStatus.REVOKED
+    db.flush()
+
+    overview = CandidateIntelligenceService(db).get_intelligence_overview(user)
+    cov_by_skill = {s.canonical_name: s for s in overview.skill_coverage.skills_preview}
+    assert (
+        cov_by_skill["Python"].coverage_status
+        == CandidateSkillCoverageStatus.ASSESSMENT_SUPPORTED
+    )
+    assert (
+        cov_by_skill["SQL"].coverage_status
+        == CandidateSkillCoverageStatus.EVIDENCE_UNAVAILABLE
+    )
+
+    assert overview.target_alignment is not None
+    gap_by_skill = {
+        r.canonical_skill_name: r for r in overview.target_alignment.requirements
+    }
+    assert gap_by_skill["Python"].gap_status == GapAnalysisStatus.SUPPORTED_EVIDENCE
+    assert gap_by_skill["SQL"].gap_status == GapAnalysisStatus.UNAVAILABLE_EVIDENCE

@@ -15,6 +15,7 @@ from app.schemas.candidate_target import (
     CandidateTargetCreate,
     CandidateTargetResponse,
 )
+from app.schemas.recommendation import GapCategory, TargetRecommendationsReport
 from app.schemas.role_gap_analysis import RoleGapAnalysisReport
 from app.schemas.role_requirement import (
     RoleRequirementCreate,
@@ -22,6 +23,7 @@ from app.schemas.role_requirement import (
     RoleRequirementResponse,
 )
 from app.services.candidate_service import CandidateService
+from app.services.recommendation_service import RecommendationService
 from app.services.role_gap_analysis_service import RoleGapAnalysisService
 from app.services.role_requirement_service import RoleRequirementService
 
@@ -218,6 +220,50 @@ def get_target_gap_analysis(
     """Perform deterministic, read-only role-gap analysis for a candidate target."""
     service = RoleGapAnalysisService(db)
     return service.analyze_target_gaps(current_user, target_id)
+
+
+@router.get(
+    "/{target_id}/recommendations",
+    response_model=TargetRecommendationsReport,
+    status_code=status.HTTP_200_OK,
+    summary="Get deterministic target recommendations",
+    description=(
+        "Generates deterministic, requirement-scoped recommendations for a candidate "
+        "target without mutating data or computing readiness scores. "
+        "`total_recommendations` and summary maps reflect the complete target "
+        "recommendation population prior to filtering and pagination."
+    ),
+)
+def get_target_recommendations(
+    target_id: uuid.UUID,
+    gap_category: GapCategory | None = Query(
+        default=None, description="Filter recommendations by gap category"
+    ),
+    importance: RequirementImportance | None = Query(
+        default=None, description="Filter recommendations by requirement importance"
+    ),
+    include_resolved: bool = Query(
+        default=False,
+        description="Include resolved recommendations (forward-compatible; Phase 5.2 synthesizes active recommendations only)",
+    ),
+    limit: int = Query(
+        default=50, ge=1, le=100, description="Page limit for recommendation items"
+    ),
+    offset: int = Query(default=0, ge=0, description="Offset for recommendation items"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> TargetRecommendationsReport:
+    """Return deterministic, read-only recommendations for a candidate target."""
+    service = RecommendationService(db)
+    return service.get_target_recommendations(
+        current_user,
+        target_id,
+        gap_category=gap_category,
+        importance=importance,
+        include_resolved=include_resolved,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.get(

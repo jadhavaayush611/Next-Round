@@ -11,6 +11,8 @@ from app.schemas.token import TokenPayload
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl=f"{settings.API_V1_STR}/auth/login")
 
+REVIEWER_ROLES: frozenset[str] = frozenset({"reviewer", "admin"})
+
 
 def get_current_user(
     token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)
@@ -42,3 +44,16 @@ def get_current_user(
     if user is None or not user.is_active:
         raise credentials_exception
     return user
+
+
+def require_reviewer(current_user: User = Depends(get_current_user)) -> User:
+    """
+    Dependency enforcing that the authenticated, active user holds a reviewer or admin role.
+    Raises 403 Forbidden for all other roles while preserving 401 checks from get_current_user.
+    """
+    if current_user.role not in REVIEWER_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Reviewer or admin role is required to access this resource",
+        )
+    return current_user

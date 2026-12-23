@@ -253,55 +253,109 @@ def test_db_role_requirement_text_not_empty_constraint(db: Session) -> None:
 
 def test_db_role_requirement_target_restrict_delete(db: Session) -> None:
     """Direct database test verifying that deleting a candidate target with requirements is restricted."""
-    if db.bind and db.bind.dialect.name == "sqlite":
-        db.execute(text("PRAGMA foreign_keys = ON"))
+    from typing import Any
 
-    user = create_test_user(db)
-    _, target = create_test_profile_and_target(db, user)
+    bind = db.get_bind()
+    is_sqlite = bool(bind and bind.dialect.name == "sqlite")
+    engine_obj: Any = getattr(bind, "engine", bind)
+    prev_fk: int | None = None
+    if is_sqlite:
+        with engine_obj.connect().execution_options(
+            isolation_level="AUTOCOMMIT"
+        ) as raw_conn:
+            prev_fk = raw_conn.execute(text("PRAGMA foreign_keys")).scalar()
+            raw_conn.execute(text("PRAGMA foreign_keys = ON"))
+            assert raw_conn.execute(text("PRAGMA foreign_keys")).scalar() == 1
 
-    req = RoleRequirement(
-        candidate_target_id=target.id,
-        skill_id=None,
-        requirement_text="Must have experience with microservices",
-        requirement_type=RequirementType.EXPERIENCE,
-        importance=RequirementImportance.REQUIRED,
-        source_type=RequirementSourceType.JOB_DESCRIPTION,
-    )
-    db.add(req)
-    db.commit()
+    try:
+        user = create_test_user(db)
+        _, target = create_test_profile_and_target(db, user)
 
-    # Attempt to delete target must fail due to ON DELETE RESTRICT
-    db.delete(target)
-    with pytest.raises(IntegrityError):
+        req = RoleRequirement(
+            candidate_target_id=target.id,
+            skill_id=None,
+            requirement_text="Must have experience with microservices",
+            requirement_type=RequirementType.EXPERIENCE,
+            importance=RequirementImportance.REQUIRED,
+            source_type=RequirementSourceType.JOB_DESCRIPTION,
+        )
+        db.add(req)
         db.commit()
-    db.rollback()
+
+        # Attempt to delete target must fail due to ON DELETE RESTRICT
+        db.delete(target)
+        with pytest.raises(IntegrityError):
+            db.commit()
+        db.rollback()
+    finally:
+        if is_sqlite:
+            db.rollback()
+            with engine_obj.connect().execution_options(
+                isolation_level="AUTOCOMMIT"
+            ) as raw_conn:
+                dbapi_conn = raw_conn.connection.dbapi_connection
+                if dbapi_conn is not None and getattr(
+                    dbapi_conn, "in_transaction", False
+                ):
+                    dbapi_conn.rollback()
+                raw_conn.execute(
+                    text(f"PRAGMA foreign_keys = {'ON' if prev_fk else 'OFF'}")
+                )
+                assert raw_conn.execute(text("PRAGMA foreign_keys")).scalar() == prev_fk
 
 
 def test_db_role_requirement_skill_restrict_delete(db: Session) -> None:
     """Direct database test verifying that deleting a canonical skill referenced by requirement is restricted."""
-    if db.bind and db.bind.dialect.name == "sqlite":
-        db.execute(text("PRAGMA foreign_keys = ON"))
+    from typing import Any
 
-    user = create_test_user(db)
-    _, target = create_test_profile_and_target(db, user)
-    skill = create_test_skill(db, name="Rust", category="Programming Language")
+    bind = db.get_bind()
+    is_sqlite = bool(bind and bind.dialect.name == "sqlite")
+    engine_obj: Any = getattr(bind, "engine", bind)
+    prev_fk: int | None = None
+    if is_sqlite:
+        with engine_obj.connect().execution_options(
+            isolation_level="AUTOCOMMIT"
+        ) as raw_conn:
+            prev_fk = raw_conn.execute(text("PRAGMA foreign_keys")).scalar()
+            raw_conn.execute(text("PRAGMA foreign_keys = ON"))
+            assert raw_conn.execute(text("PRAGMA foreign_keys")).scalar() == 1
 
-    req = RoleRequirement(
-        candidate_target_id=target.id,
-        skill_id=skill.id,
-        requirement_text="Strong fluency in Rust systems programming",
-        requirement_type=RequirementType.SKILL,
-        importance=RequirementImportance.REQUIRED,
-        source_type=RequirementSourceType.CURATED_ROLE,
-    )
-    db.add(req)
-    db.commit()
+    try:
+        user = create_test_user(db)
+        _, target = create_test_profile_and_target(db, user)
+        skill = create_test_skill(db, name="Rust", category="Programming Language")
 
-    # Attempt to delete skill must fail due to ON DELETE RESTRICT
-    db.delete(skill)
-    with pytest.raises(IntegrityError):
+        req = RoleRequirement(
+            candidate_target_id=target.id,
+            skill_id=skill.id,
+            requirement_text="Strong fluency in Rust systems programming",
+            requirement_type=RequirementType.SKILL,
+            importance=RequirementImportance.REQUIRED,
+            source_type=RequirementSourceType.CURATED_ROLE,
+        )
+        db.add(req)
         db.commit()
-    db.rollback()
+
+        # Attempt to delete skill must fail due to ON DELETE RESTRICT
+        db.delete(skill)
+        with pytest.raises(IntegrityError):
+            db.commit()
+        db.rollback()
+    finally:
+        if is_sqlite:
+            db.rollback()
+            with engine_obj.connect().execution_options(
+                isolation_level="AUTOCOMMIT"
+            ) as raw_conn:
+                dbapi_conn = raw_conn.connection.dbapi_connection
+                if dbapi_conn is not None and getattr(
+                    dbapi_conn, "in_transaction", False
+                ):
+                    dbapi_conn.rollback()
+                raw_conn.execute(
+                    text(f"PRAGMA foreign_keys = {'ON' if prev_fk else 'OFF'}")
+                )
+                assert raw_conn.execute(text("PRAGMA foreign_keys")).scalar() == prev_fk
 
 
 # =============================================================================

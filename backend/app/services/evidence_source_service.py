@@ -6,6 +6,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.evidence_source import (
+    AccessMode,
     EvidenceSource,
     EvidenceSourceStatus,
     EvidenceSourceType,
@@ -56,6 +57,14 @@ class EvidenceSourceService:
         - last_checked_at is initialized to None.
         - Duplicate registration by the same candidate is rejected or safely re-activated.
         """
+        if (
+            source_in.source_type == EvidenceSourceType.ASSESSMENT
+            or source_in.access_mode == AccessMode.INTERNAL
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Internal or assessment evidence sources cannot be registered via candidate APIs.",
+            )
         try:
             normalized_uri = normalize_and_validate_url(
                 source_in.source_uri, source_in.source_type
@@ -137,6 +146,14 @@ class EvidenceSourceService:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Evidence source not found.",
+            )
+        if (
+            source.source_type == EvidenceSourceType.ASSESSMENT
+            or source.access_mode == AccessMode.INTERNAL
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Internal or assessment evidence sources cannot be modified or revoked via candidate APIs.",
             )
 
         updated = self.source_repo.update(

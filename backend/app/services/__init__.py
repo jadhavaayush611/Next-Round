@@ -1,3 +1,23 @@
+from app.services.assessment_attempt_service import (
+    AssessmentAttemptError,
+    AssessmentAttemptService,
+    AssessmentUnavailableError,
+    AttemptExpiredError,
+    AttemptNotFoundError,
+    AttemptStateError,
+    PayloadTooLargeError,
+    StaleRevisionError,
+    SubmissionValidationError,
+)
+from app.services.assessment_catalog_service import (
+    AssessmentCatalogError,
+    AssessmentCatalogService,
+    AssessmentImmutableError,
+    AssessmentNotFoundError,
+    AssessmentValidationError,
+    RubricNotFoundError,
+    TaskNotFoundError,
+)
 from app.services.candidate_intelligence_service import (
     CandidateIntelligenceService,
 )
@@ -7,6 +27,15 @@ from app.services.candidate_skill_coverage_service import (
 )
 from app.services.candidate_skill_service import CandidateSkillService
 from app.services.claim_evidence_matching_service import ClaimEvidenceMatchingService
+from app.services.competency_service import (
+    CompetencyAlreadyExistsError,
+    CompetencyNotFoundError,
+    CompetencyService,
+    CompetencyServiceError,
+    CompetencyValidationError,
+    SkillNameCollisionError,
+    SkillNotFoundError,
+)
 from app.services.evidence_item_service import EvidenceItemService
 from app.services.evidence_source_service import EvidenceSourceService
 from app.services.extraction import (
@@ -35,12 +64,30 @@ from app.services.user import UserService
 from app.services.verification_result_service import VerificationResultService
 
 __all__ = [
+    "AliasCollisionError",
+    "AmbiguousSkillError",
+    "AssessmentAttemptError",
+    "AssessmentAttemptService",
+    "AssessmentCatalogError",
+    "AssessmentCatalogService",
+    "AssessmentImmutableError",
+    "AssessmentNotFoundError",
+    "AssessmentUnavailableError",
+    "AssessmentValidationError",
+    "AttemptExpiredError",
+    "AttemptNotFoundError",
+    "AttemptStateError",
     "BaseStorageService",
     "CandidateIntelligenceService",
     "CandidateService",
     "CandidateSkillCoverageService",
     "CandidateSkillService",
     "ClaimEvidenceMatchingService",
+    "CompetencyAlreadyExistsError",
+    "CompetencyNotFoundError",
+    "CompetencyService",
+    "CompetencyServiceError",
+    "CompetencyValidationError",
     "DocumentExtractionService",
     "EvidenceItemService",
     "EvidenceSourceService",
@@ -50,17 +97,22 @@ __all__ = [
     "ExtractionResult",
     "ExtractionStatus",
     "LocalStorageService",
+    "PayloadTooLargeError",
     "Provenance",
     "ResumeParseService",
     "ResumeService",
-    "SemanticResumeParser",
-    "UserService",
-    "VerificationResultService",
-    "SkillService",
     "RoleGapAnalysisService",
     "RoleRequirementParser",
     "RoleRequirementService",
+    "RubricNotFoundError",
+    "SemanticResumeParser",
     "SkillAlreadyExistsError",
-    "AliasCollisionError",
-    "AmbiguousSkillError",
+    "SkillNameCollisionError",
+    "SkillNotFoundError",
+    "SkillService",
+    "StaleRevisionError",
+    "SubmissionValidationError",
+    "TaskNotFoundError",
+    "UserService",
+    "VerificationResultService",
 ]

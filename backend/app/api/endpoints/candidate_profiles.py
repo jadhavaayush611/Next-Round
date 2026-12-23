@@ -44,6 +44,12 @@ def get_candidate_intelligence_overview(
         ge=0,
         description="Offset for the skills preview slice",
     ),
+    recommendations_preview_limit: int = Query(
+        default=5,
+        ge=1,
+        le=20,
+        description="Maximum number of active target recommendations to include in the preview slice",
+    ),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> CandidateIntelligenceOverviewResponse:
@@ -54,6 +60,7 @@ def get_candidate_intelligence_overview(
         freshness_threshold_days=freshness_threshold_days,
         skills_preview_limit=skills_preview_limit,
         skills_preview_offset=skills_preview_offset,
+        recommendations_preview_limit=recommendations_preview_limit,
     )
 
 

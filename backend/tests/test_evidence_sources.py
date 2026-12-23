@@ -5,7 +5,9 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from app.models.evidence_source import (
+    AccessMode,
     EvidenceSource,
+    EvidenceSourceStatus,
     EvidenceSourceType,
 )
 from app.models.user import User
@@ -75,11 +77,6 @@ def test_register_evidence_source_all_supported_types(
             "PORTFOLIO",
             "https://linustorvalds.dev/projects",
             "https://linustorvalds.dev/projects",
-        ),
-        (
-            "ASSESSMENT",
-            "https://assessments.internal.net/test/123",
-            "https://assessments.internal.net/test/123",
         ),
         (
             "OTHER",
@@ -572,3 +569,114 @@ def test_database_cascade_on_user_deletion(db: Session) -> None:
 
     # Verify source was cascade-deleted
     assert db.get(EvidenceSource, source_id) is None
+
+
+def test_candidate_cannot_register_assessment_or_internal_source(
+    client: TestClient, db: Session
+) -> None:
+    """Candidates must not be able to register ASSESSMENT or INTERNAL evidence sources."""
+    _, headers = register_user(client, "block_reg@nextround.in", "Blocked Candidate")
+
+    res_assessment = client.post(
+        "/api/v1/evidence-sources",
+        headers=headers,
+        json={
+            "source_type": "ASSESSMENT",
+            "source_uri": "https://assessments.internal.net/test/123",
+            "access_mode": "PUBLIC",
+        },
+    )
+    assert res_assessment.status_code == status.HTTP_403_FORBIDDEN
+
+    res_internal = client.post(
+        "/api/v1/evidence-sources",
+        headers=headers,
+        json={
+            "source_type": "OTHER",
+            "source_uri": "https://example.com/private",
+            "access_mode": "INTERNAL",
+        },
+    )
+    assert res_internal.status_code == status.HTTP_403_FORBIDDEN
+
+
+def test_candidate_cannot_revoke_update_or_collect_assessment_source(
+    client: TestClient, db: Session
+) -> None:
+    """Candidates must not be able to revoke, mutate, or collect from internal assessment sources."""
+    _, headers = register_user(client, "block_mod@nextround.in", "Blocked Mutator")
+    user = db.query(User).filter(User.email == "block_mod@nextround.in").one()
+
+    source = EvidenceSource(
+        user_id=user.id,
+        source_type=EvidenceSourceType.ASSESSMENT,
+        source_uri=f"nextround://assessments/attempts/{uuid.uuid4()}",
+        access_mode=AccessMode.INTERNAL,
+        access_status=EvidenceSourceStatus.AVAILABLE,
+    )
+    db.add(source)
+    db.commit()
+
+    res_revoke = client.patch(
+        f"/api/v1/evidence-sources/{source.id}/revoke",
+        headers=headers,
+    )
+    assert res_revoke.status_code == status.HTTP_403_FORBIDDEN
+
+    res_patch = client.patch(
+        f"/api/v1/evidence-sources/{source.id}",
+        headers=headers,
+        json={"access_status": "REVOKED"},
+    )
+    assert res_patch.status_code == status.HTTP_403_FORBIDDEN
+
+    res_collect = client.post(
+        f"/api/v1/evidence-sources/{source.id}/collect",
+        headers=headers,
+    )
+    assert res_collect.status_code == status.HTTP_400_BAD_REQUEST
+
+    db.refresh(source)
+    assert source.access_status == EvidenceSourceStatus.AVAILABLE
+
+
+def test_candidate_can_read_own_assessment_source_only_without_mutation(
+    client: TestClient, db: Session
+) -> None:
+    """Candidates can read their own ASSESSMENT/INTERNAL source metadata without mutating it, while other users get 404."""
+    _, owner_headers = register_user(client, "read_own@nextround.in", "Owner User")
+    _, other_headers = register_user(client, "read_other@nextround.in", "Other User")
+    owner = db.query(User).filter(User.email == "read_own@nextround.in").one()
+
+    source = EvidenceSource(
+        user_id=owner.id,
+        source_type=EvidenceSourceType.ASSESSMENT,
+        source_uri=f"nextround://assessments/attempts/{uuid.uuid4()}",
+        access_mode=AccessMode.INTERNAL,
+        access_status=EvidenceSourceStatus.AVAILABLE,
+    )
+    db.add(source)
+    db.commit()
+    original_checked_at = source.last_checked_at
+
+    res_get = client.get(
+        f"/api/v1/evidence-sources/{source.id}",
+        headers=owner_headers,
+    )
+    assert res_get.status_code == status.HTTP_200_OK
+    body = res_get.json()
+    assert body["id"] == str(source.id)
+    assert body["source_type"] == "ASSESSMENT"
+    assert body["access_mode"] == "INTERNAL"
+    assert body["access_status"] == "AVAILABLE"
+
+    res_other = client.get(
+        f"/api/v1/evidence-sources/{source.id}",
+        headers=other_headers,
+    )
+    assert res_other.status_code == status.HTTP_404_NOT_FOUND
+
+    db.refresh(source)
+    assert source.access_status == EvidenceSourceStatus.AVAILABLE
+    assert source.access_mode == AccessMode.INTERNAL
+    assert source.last_checked_at == original_checked_at
