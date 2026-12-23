@@ -151,6 +151,12 @@ class TargetRecommendationsReport(BaseModel):
     """
     Deterministic, read-only personalized recommendations report for a candidate target.
     Preserves provenance and disclaimers without numeric readiness scores.
+
+    `total_recommendations`, `category_summary`, `priority_summary`, and
+    `importance_summary` reflect the complete recommendation population for the
+    target prior to query filtering (`gap_category`, `importance`) and pagination
+    (`limit`, `offset`), while `recommendations` contains the filtered and
+    paginated slice.
     """
 
     model_config = ConfigDict(from_attributes=True)
@@ -162,5 +168,6 @@ class TargetRecommendationsReport(BaseModel):
     total_recommendations: int
     category_summary: dict[str, int]
     priority_summary: dict[str, int]
+    importance_summary: dict[str, int] = Field(default_factory=dict)
     recommendations: list[RecommendationItem] = Field(default_factory=list)
     audit_disclaimers: list[str] = Field(default_factory=list)

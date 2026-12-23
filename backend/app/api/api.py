@@ -36,6 +36,12 @@ api_router.include_router(
 )
 api_router.include_router(
     candidate_targets.router,
+    prefix="/candidate/targets",
+    tags=["candidate-targets"],
+    include_in_schema=False,
+)
+api_router.include_router(
+    candidate_targets.router,
     prefix="/candidate-profile/targets",
     tags=["candidate-targets"],
     include_in_schema=False,

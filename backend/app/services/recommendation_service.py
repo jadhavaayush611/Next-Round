@@ -24,6 +24,7 @@ from app.repositories.resume import ResumeRepository
 from app.repositories.resume_parse import ResumeParseRepository
 from app.schemas.candidate_skill_coverage import (
     CandidateSkillCoverageItem,
+    CandidateSkillCoverageReport,
     CandidateSkillCoverageStatus,
 )
 from app.schemas.recommendation import (
@@ -38,7 +39,11 @@ from app.schemas.recommendation import (
     RecommendedAction,
     TargetRecommendationsReport,
 )
-from app.schemas.role_gap_analysis import GapAnalysisStatus, RoleGapRequirementItem
+from app.schemas.role_gap_analysis import (
+    GapAnalysisStatus,
+    RoleGapAnalysisReport,
+    RoleGapRequirementItem,
+)
 from app.services.candidate_skill_coverage_service import (
     CandidateSkillCoverageService,
 )
@@ -122,24 +127,45 @@ class RecommendationService:
         return self.get_target_recommendations(user, active_target.id)
 
     def get_target_recommendations(
-        self, user: User, target_id: uuid.UUID
+        self,
+        user: User,
+        target_id: uuid.UUID,
+        *,
+        gap_category: GapCategory | None = None,
+        importance: RequirementImportance | None = None,
+        include_resolved: bool = False,
+        limit: int | None = None,
+        offset: int = 0,
+        gap_report: RoleGapAnalysisReport | None = None,
+        coverage_report: CandidateSkillCoverageReport | None = None,
     ) -> TargetRecommendationsReport:
         """
         Generate a deterministic, read-only recommendations report for a specific
         candidate target. Raises 404 for nonexistent or unowned targets.
+
+        `total_recommendations`, `category_summary`, `priority_summary`, and
+        `importance_summary` always reflect the complete recommendation population
+        for the target prior to filtering (`gap_category`, `importance`) and
+        pagination (`limit`, `offset`).
+
+        In Phase 5.2 (prior to Phase 5.3 resolution-state persistence), only active
+        unresolved recommendations are synthesized; `include_resolved` is accepted
+        for forward-compatible API contracts without fabricating resolved items.
         """
         # 1. Authoritative role-gap report (enforces candidate ownership -> 404)
-        gap_report = self.gap_service.analyze_target_gaps(user, target_id)
+        if gap_report is None:
+            gap_report = self.gap_service.analyze_target_gaps(user, target_id)
 
         # 2. Authoritative full-population skill coverage report (1 batched pass)
-        coverage_report = self.coverage_service.get_coverage_report(
-            user=user,
-            skill_id=None,
-            limit=10000,
-            offset=0,
-            unassociated_claims_limit=0,
-            unassociated_claims_offset=0,
-        )
+        if coverage_report is None:
+            coverage_report = self.coverage_service.get_coverage_report(
+                user=user,
+                skill_id=None,
+                limit=10000,
+                offset=0,
+                unassociated_claims_limit=0,
+                unassociated_claims_offset=0,
+            )
         coverage_by_skill_id: dict[uuid.UUID, CandidateSkillCoverageItem] = {
             item.skill_id: item for item in coverage_report.skills
         }
@@ -241,25 +267,75 @@ class RecommendationService:
             ranked_items.append((sort_key, rec))
 
         ranked_items.sort(key=lambda pair: pair[0])
-        recommendations = [pair[1] for pair in ranked_items]
+        all_recommendations = [pair[1] for pair in ranked_items]
 
         category_summary = {cat.value: 0 for cat in GapCategory}
         priority_summary = {tier.value: 0 for tier in RecommendationPriorityTier}
-        for rec in recommendations:
+        importance_summary = {imp.value: 0 for imp in RequirementImportance}
+        for rec in all_recommendations:
             category_summary[rec.gap_category.value] += 1
             priority_summary[rec.priority_tier.value] += 1
+            importance_summary[rec.provenance.importance.value] += 1
+
+        filtered_recommendations = self._filter_recommendations(
+            all_recommendations,
+            gap_category=gap_category,
+            importance=importance,
+            include_resolved=include_resolved,
+        )
+        paginated_recommendations = self._paginate_recommendations(
+            filtered_recommendations,
+            limit=limit,
+            offset=offset,
+        )
 
         return TargetRecommendationsReport(
             candidate_target_id=gap_report.candidate_target_id,
             role_title=gap_report.role_title,
             company=gap_report.company,
             generated_at=datetime.now(UTC),
-            total_recommendations=len(recommendations),
+            total_recommendations=len(all_recommendations),
             category_summary=category_summary,
             priority_summary=priority_summary,
-            recommendations=recommendations,
+            importance_summary=importance_summary,
+            recommendations=paginated_recommendations,
             audit_disclaimers=list(RECOMMENDATION_AUDIT_DISCLAIMERS),
         )
+
+    @staticmethod
+    def _filter_recommendations(
+        recommendations: list[RecommendationItem],
+        *,
+        gap_category: GapCategory | None,
+        importance: RequirementImportance | None,
+        include_resolved: bool,
+    ) -> list[RecommendationItem]:
+        """
+        Filter sorted recommendations without altering their deterministic order.
+        `include_resolved` is preserved for Phase 5.3 compatibility; Phase 5.2
+        synthesizes active recommendations only.
+        """
+        _ = include_resolved
+        result = recommendations
+        if gap_category is not None:
+            result = [r for r in result if r.gap_category == gap_category]
+        if importance is not None:
+            result = [r for r in result if r.provenance.importance == importance]
+        return result
+
+    @staticmethod
+    def _paginate_recommendations(
+        recommendations: list[RecommendationItem],
+        *,
+        limit: int | None,
+        offset: int,
+    ) -> list[RecommendationItem]:
+        """Slice sorted/filtered recommendations using validated offset and optional limit."""
+        if offset < 0:
+            offset = 0
+        if limit is None:
+            return recommendations[offset:]
+        return recommendations[offset : offset + limit]
 
     # -------------------------------------------------------------------------
     # Requirement-Level Classification & Action Synthesis

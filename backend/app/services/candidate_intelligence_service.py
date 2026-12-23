@@ -26,6 +26,7 @@ from app.schemas.candidate_intelligence import (
     EvidenceSourceOverviewItem,
     EvidenceSourcesOverview,
     ProfileSummary,
+    RecommendationsOverview,
     ResumeProvenanceSummary,
     SkillCoverageOverview,
     SkillPreviewItem,
@@ -33,9 +34,12 @@ from app.schemas.candidate_intelligence import (
     TargetRequirementAlignmentItem,
     TargetSummary,
 )
+from app.schemas.candidate_skill_coverage import CandidateSkillCoverageReport
+from app.schemas.role_gap_analysis import RoleGapAnalysisReport
 from app.services.candidate_skill_coverage_service import (
     CandidateSkillCoverageService,
 )
+from app.services.recommendation_service import RecommendationService
 from app.services.role_gap_analysis_service import RoleGapAnalysisService
 
 # Static invariant disclaimers required by Milestone 0 & Shared Invariants contract
@@ -74,6 +78,7 @@ class CandidateIntelligenceService:
         # Delegated authoritative services
         self.coverage_service = CandidateSkillCoverageService(db)
         self.gap_analysis_service = RoleGapAnalysisService(db)
+        self.recommendation_service = RecommendationService(db)
 
     def get_intelligence_overview(
         self,
@@ -81,6 +86,7 @@ class CandidateIntelligenceService:
         freshness_threshold_days: int | None = None,
         skills_preview_limit: int = 10,
         skills_preview_offset: int = 0,
+        recommendations_preview_limit: int = 5,
     ) -> CandidateIntelligenceOverviewResponse:
         """
         Build an evidence-backed candidate intelligence overview for the authenticated user.
@@ -91,23 +97,41 @@ class CandidateIntelligenceService:
         profile_summary, active_target_id = self._resolve_profile_and_target(user)
 
         # 2. Target Alignment & Role Gap Analysis (only if active target exists)
-        target_alignment_overview, target_canonical_skill_ids = (
+        target_alignment_overview, target_canonical_skill_ids, gap_report = (
             self._resolve_target_alignment(user, active_target_id)
         )
 
         # 3. Evidence-Backed Skill Coverage (Full population status + bounded preview)
-        skill_coverage_overview = self._resolve_skill_coverage(
+        skill_coverage_overview, full_coverage_report = self._resolve_skill_coverage(
             user=user,
             target_canonical_skill_ids=target_canonical_skill_ids,
             freshness_threshold_days=freshness_threshold_days,
             preview_limit=skills_preview_limit,
             preview_offset=skills_preview_offset,
+            fetch_full_population=active_target_id is not None,
         )
 
-        # 4. Resume Provenance and Claim Origin Partitions
+        # 4. Bounded Recommendations Preview (only if active target exists; reuses reports)
+        recommendations_overview: RecommendationsOverview | None = None
+        if active_target_id is not None and gap_report is not None:
+            rec_report = self.recommendation_service.get_target_recommendations(
+                user=user,
+                target_id=active_target_id,
+                limit=recommendations_preview_limit,
+                offset=0,
+                gap_report=gap_report,
+                coverage_report=full_coverage_report,
+            )
+            recommendations_overview = RecommendationsOverview(
+                total_active_recommendations=rec_report.total_recommendations,
+                category_summary=rec_report.category_summary,
+                top_recommendations=rec_report.recommendations,
+            )
+
+        # 5. Resume Provenance and Claim Origin Partitions
         resume_provenance_summary = self._resolve_resume_provenance(user)
 
-        # 5. Connected Evidence Sources Overview (Sanitized, full-population counts)
+        # 6. Connected Evidence Sources Overview (Sanitized, full-population counts)
         evidence_sources_overview = self._resolve_evidence_sources(user)
 
         return CandidateIntelligenceOverviewResponse(
@@ -117,6 +141,7 @@ class CandidateIntelligenceService:
             evidence_sources=evidence_sources_overview,
             skill_coverage=skill_coverage_overview,
             target_alignment=target_alignment_overview,
+            recommendations=recommendations_overview,
             audit_disclaimers=list(OVERVIEW_AUDIT_DISCLAIMERS),
         )
 
@@ -158,13 +183,15 @@ class CandidateIntelligenceService:
 
     def _resolve_target_alignment(
         self, user: User, active_target_id: uuid.UUID | None
-    ) -> tuple[TargetAlignmentOverview | None, set[uuid.UUID]]:
+    ) -> tuple[
+        TargetAlignmentOverview | None, set[uuid.UUID], RoleGapAnalysisReport | None
+    ]:
         """
         Evaluate target role requirements and gap analysis for active target via RoleGapAnalysisService.
         Extracts mapped canonical skill IDs for target correlation.
         """
         if not active_target_id:
-            return None, set()
+            return None, set(), None
 
         report = self.gap_analysis_service.analyze_target_gaps(user, active_target_id)
 
@@ -196,7 +223,7 @@ class CandidateIntelligenceService:
             gap_status_summary=report.status_summary,
             requirements=req_items,
         )
-        return overview, target_canonical_skill_ids
+        return overview, target_canonical_skill_ids, report
 
     def _resolve_skill_coverage(
         self,
@@ -205,7 +232,8 @@ class CandidateIntelligenceService:
         freshness_threshold_days: int | None,
         preview_limit: int,
         preview_offset: int,
-    ) -> SkillCoverageOverview:
+        fetch_full_population: bool = False,
+    ) -> tuple[SkillCoverageOverview, CandidateSkillCoverageReport | None]:
         """
         Evaluate full candidate skill population via CandidateSkillCoverageService.
         Decorates returned preview items with is_required_by_active_target without altering
@@ -214,15 +242,21 @@ class CandidateIntelligenceService:
         coverage_report = self.coverage_service.get_coverage_report(
             user=user,
             skill_id=None,
-            limit=preview_limit,
-            offset=preview_offset,
+            limit=10000 if fetch_full_population else preview_limit,
+            offset=0 if fetch_full_population else preview_offset,
             freshness_threshold_days=freshness_threshold_days,
             unassociated_claims_limit=0,
             unassociated_claims_offset=0,
         )
 
+        skills_slice = (
+            coverage_report.skills[preview_offset : preview_offset + preview_limit]
+            if fetch_full_population
+            else coverage_report.skills
+        )
+
         preview_items: list[SkillPreviewItem] = []
-        for item in coverage_report.skills:
+        for item in skills_slice:
             is_required = item.skill_id in target_canonical_skill_ids
             preview_items.append(
                 SkillPreviewItem(
@@ -236,7 +270,7 @@ class CandidateIntelligenceService:
                 )
             )
 
-        return SkillCoverageOverview(
+        overview = SkillCoverageOverview(
             total_skills_evaluated=coverage_report.total_skills_evaluated,
             status_summary=coverage_report.status_summary,
             unassociated_skill_claims_total=coverage_report.unassociated_skill_claims_total,
@@ -245,10 +279,9 @@ class CandidateIntelligenceService:
             preview_count=len(preview_items),
             skills_preview=preview_items,
         )
+        return overview, (coverage_report if fetch_full_population else None)
 
-    def _resolve_resume_provenance(
-        self, user: User
-    ) -> ResumeProvenanceSummary | None:
+    def _resolve_resume_provenance(self, user: User) -> ResumeProvenanceSummary | None:
         """
         Retrieve latest resume, latest successful parse snapshot, and partitioned claim counts.
         Distinguishes latest uploaded resume from latest parsed snapshot.
@@ -288,9 +321,7 @@ class CandidateIntelligenceService:
         claims_from_latest_parse_count = 0
         if latest_ready_parse:
             claims_from_latest_parse_count = sum(
-                1
-                for c in all_user_claims
-                if c.resume_parse_id == latest_ready_parse.id
+                1 for c in all_user_claims if c.resume_parse_id == latest_ready_parse.id
             )
 
         return ResumeProvenanceSummary(
@@ -325,7 +356,9 @@ class CandidateIntelligenceService:
 
         sanitized_items: list[EvidenceSourceOverviewItem] = []
         for s in sources:
-            source_host, source_path = self._sanitize_source_uri(s.source_type, s.source_uri)
+            source_host, source_path = self._sanitize_source_uri(
+                s.source_type, s.source_uri
+            )
             sanitized_items.append(
                 EvidenceSourceOverviewItem(
                     source_id=s.id,
