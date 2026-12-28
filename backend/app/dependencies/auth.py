@@ -57,3 +57,16 @@ def require_reviewer(current_user: User = Depends(get_current_user)) -> User:
             detail="Reviewer or admin role is required to access this resource",
         )
     return current_user
+
+
+def require_admin(current_user: User = Depends(get_current_user)) -> User:
+    """
+    Dependency enforcing that the authenticated, active user holds the admin role.
+    Reviewers and standard candidate users receive 403 Forbidden.
+    """
+    if current_user.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin role is required to access this resource",
+        )
+    return current_user

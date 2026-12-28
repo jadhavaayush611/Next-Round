@@ -10,6 +10,8 @@ from app.api.endpoints import (
     candidate_skills,
     candidate_targets,
     evidence_sources,
+    learning,
+    learning_authoring,
     resumes,
     reviews,
     taxonomy,
@@ -91,4 +93,16 @@ api_router.include_router(
     candidate_disciplines.router,
     prefix="/candidate-profile/disciplines",
     tags=["candidate-disciplines"],
+)
+
+# Hybrid Learning Content Catalog (Phase 6.3)
+api_router.include_router(
+    learning_authoring.router,
+    prefix="/learning/authoring",
+    tags=["learning-authoring"],
+)
+api_router.include_router(
+    learning.router,
+    prefix="/learning",
+    tags=["learning"],
 )

@@ -33,6 +33,17 @@ from app.models.evidence_source import (
     EvidenceSourceStatus,
     EvidenceSourceType,
 )
+from app.models.learning_content import (
+    ContentStatus,
+    ExternalAccessType,
+    ExternalResource,
+    ExternalResourceTopic,
+    ExternalResourceType,
+    LearningDifficulty,
+    ResourceAvailabilityStatus,
+    StudyMaterial,
+    StudyMaterialType,
+)
 from app.models.resume import Resume, ResumeStatus
 from app.models.resume_parse import ParseStatus, ResumeParse
 from app.models.role_requirement import (
@@ -123,4 +134,13 @@ __all__ = [
     "TopicSkill",
     "LearningObjective",
     "CandidateDiscipline",
+    "ContentStatus",
+    "LearningDifficulty",
+    "StudyMaterialType",
+    "ExternalResourceType",
+    "ExternalAccessType",
+    "ResourceAvailabilityStatus",
+    "StudyMaterial",
+    "ExternalResource",
+    "ExternalResourceTopic",
 ]
