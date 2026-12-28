@@ -5,12 +5,14 @@ from app.api.endpoints import (
     assessments,
     auth,
     candidate_claims,
+    candidate_disciplines,
     candidate_profiles,
     candidate_skills,
     candidate_targets,
     evidence_sources,
     resumes,
     reviews,
+    taxonomy,
     users,
 )
 
@@ -82,3 +84,11 @@ api_router.include_router(
 
 # Manual Review Foundation
 api_router.include_router(reviews.router, prefix="/reviews", tags=["reviews"])
+
+# Multi-Discipline Taxonomy Foundation (Phase 6.2)
+api_router.include_router(taxonomy.router, prefix="/taxonomy", tags=["taxonomy"])
+api_router.include_router(
+    candidate_disciplines.router,
+    prefix="/candidate-profile/disciplines",
+    tags=["candidate-disciplines"],
+)

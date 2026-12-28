@@ -9,6 +9,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.session import Base
 
 if TYPE_CHECKING:
+    from app.models.candidate_discipline import CandidateDiscipline
     from app.models.candidate_target import CandidateTarget
     from app.models.user import User
 
@@ -56,4 +57,10 @@ class CandidateProfile(Base):
         back_populates="candidate_profile",
         cascade="all, delete-orphan",
         order_by="CandidateTarget.created_at.desc()",
+    )
+    disciplines: Mapped[list["CandidateDiscipline"]] = relationship(
+        "CandidateDiscipline",
+        back_populates="candidate_profile",
+        cascade="all, delete-orphan",
+        order_by="CandidateDiscipline.created_at.asc()",
     )

@@ -8,6 +8,7 @@ from app.models.assessment_definition import (
 )
 from app.models.assessment_task import AssessmentTask, TaskType
 from app.models.candidate_claim import CandidateClaim, ClaimOrigin, ClaimType
+from app.models.candidate_discipline import CandidateDiscipline
 from app.models.candidate_profile import CandidateProfile
 from app.models.candidate_skill import CandidateSkill, CandidateSkillEvidence
 from app.models.candidate_target import CandidateTarget
@@ -42,6 +43,16 @@ from app.models.role_requirement import (
 )
 from app.models.skill import Skill
 from app.models.task_submission import TaskSubmission, TaskSubmissionStatus
+from app.models.taxonomy import (
+    DisciplineSubject,
+    EngineeringDiscipline,
+    LearningObjective,
+    PrerequisiteType,
+    Subject,
+    Topic,
+    TopicPrerequisite,
+    TopicSkill,
+)
 from app.models.user import User
 from app.models.verification_result import (
     VerificationEvidence,
@@ -103,4 +114,13 @@ __all__ = [
     "CriterionEvaluation",
     "ManualReview",
     "ManualCriterionReview",
+    "EngineeringDiscipline",
+    "Subject",
+    "DisciplineSubject",
+    "Topic",
+    "TopicPrerequisite",
+    "PrerequisiteType",
+    "TopicSkill",
+    "LearningObjective",
+    "CandidateDiscipline",
 ]
