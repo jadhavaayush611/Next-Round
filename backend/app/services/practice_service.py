@@ -399,13 +399,9 @@ class PracticeService:
             topic_id=topic_id,
             limit=limit,
             offset=offset,
+            include_details=True,
         )
-        views = []
-        for s in sessions:
-            detailed = self.session_repo.get_candidate_session(s.id, user_id)
-            if detailed is not None:
-                views.append(self._to_session_view(detailed))
-        return views, total
+        return [self._to_session_view(s) for s in sessions], total
 
     def complete_session(
         self, user_id: uuid.UUID, session_id: uuid.UUID

@@ -149,16 +149,33 @@ class PracticeItemRepository(BaseRepository[PracticeItem]):
         self, item_ids: Sequence[uuid.UUID]
     ) -> list[PracticeItem]:
         """
-        Fetch eligible PUBLISHED items matching item_ids (active taxonomy only)
-        and return them in the exact order of item_ids.
+        Fetch latest eligible PUBLISHED items matching item_ids (active taxonomy only)
+        and return them in the exact order of item_ids. Superseded PUBLISHED versions
+        cannot enter new sessions, while existing sessions retain their pinned UUIDs.
         """
         if not item_ids:
             return []
+        latest_pub_subq = (
+            select(
+                self.model.identifier.label("sub_identifier"),
+                func.max(self.model.version).label("max_version"),
+            )
+            .where(self.model.status == ContentStatus.PUBLISHED)
+            .group_by(self.model.identifier)
+            .subquery()
+        )
         stmt = self._active_taxonomy_filter(
             select(self.model)
             .options(
                 selectinload(self.model.topic).selectinload(Topic.subject),
                 selectinload(self.model.learning_objective),
+            )
+            .join(
+                latest_pub_subq,
+                and_(
+                    self.model.identifier == latest_pub_subq.c.sub_identifier,
+                    self.model.version == latest_pub_subq.c.max_version,
+                ),
             )
             .where(
                 self.model.id.in_(list(item_ids)),
@@ -358,8 +375,18 @@ class PracticeSessionRepository(BaseRepository[PracticeSession]):
         topic_id: uuid.UUID | None = None,
         limit: int = 20,
         offset: int = 0,
+        include_details: bool = False,
     ) -> tuple[Sequence[PracticeSession], int]:
         base_stmt = select(self.model).where(self.model.user_id == user_id)
+        if include_details:
+            base_stmt = base_stmt.options(
+                selectinload(self.model.session_items).selectinload(
+                    PracticeSessionItem.practice_item
+                ),
+                selectinload(self.model.attempts).selectinload(
+                    PracticeAttempt.evaluation
+                ),
+            )
         count_stmt = select(func.count(self.model.id)).where(
             self.model.user_id == user_id
         )

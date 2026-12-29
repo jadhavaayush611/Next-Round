@@ -3,16 +3,17 @@ import uuid
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from fastapi import status
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event, select
+from sqlalchemy import create_engine, event, func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.security import get_password_hash
 from app.db.session import Base, get_db
-from app.models.learning_content import LearningDifficulty
+from app.models.learning_content import ContentStatus, LearningDifficulty
 from app.models.practice import (
     PracticeItem,
     PracticeQuestionType,
@@ -614,3 +615,188 @@ def test_authoring_postgres_concurrent_revisions_and_publish(
         assert outcomes.count("conflict") == 2
     finally:
         harness.teardown()
+
+
+# ==============================================================================
+# 5. Stage 6 Hardening Tests (Size Caps, Self-Assessed, Rollback, Superseded)
+# ==============================================================================
+
+
+def test_authoring_payload_size_caps_and_self_assessed_validation(
+    authoring_env: tuple[TestClient, Session],
+) -> None:
+    client, db = authoring_env
+    _, admin_headers = _create_user_with_headers(
+        client, db, role="admin", prefix="adm_s6"
+    )
+    tax = _seed_taxonomy(db)
+    topic: Topic = tax["topic"]  # type: ignore[assignment]
+
+    # Invalid SELF_ASSESSED evaluator_config cases (unknown key, bad bool, non-str ref, leak)
+    bad_self_cases = [
+        ({"instructions": "Trace"}, {"expected_value": "42"}),
+        ({"instructions": "Trace"}, {"reveal_reference_after_submit": "yes"}),
+        ({"instructions": "Trace"}, {"reference_solution_markdown": 123}),
+        (
+            {"instructions": "Trace", "reference_solution_markdown": "secret"},
+            {"reveal_reference_after_submit": False},
+        ),
+    ]
+    for idx, (cand_p, eval_c) in enumerate(bad_self_cases):
+        resp = client.post(
+            "/api/v1/practice/authoring/items",
+            json={
+                "identifier": f"s6-bad-self-{idx}",
+                "topic_id": str(topic.id),
+                "question_type": "SELF_ASSESSED",
+                "title": "Self Assessed Bad",
+                "prompt_markdown": "Explain.",
+                "difficulty": "BEGINNER",
+                "candidate_payload": cand_p,
+                "evaluator_config": eval_c,
+            },
+            headers=admin_headers,
+        )
+        assert resp.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
+    # Boundary-valid evaluator_config (just under 64 KB) succeeds
+    ok_ref = "x" * (60 * 1024)
+    r_ok = client.post(
+        "/api/v1/practice/authoring/items",
+        json={
+            "identifier": "s6-size-ok",
+            "topic_id": str(topic.id),
+            "question_type": "SELF_ASSESSED",
+            "title": "Size Boundary OK",
+            "prompt_markdown": "Explain.",
+            "difficulty": "BEGINNER",
+            "candidate_payload": {"instructions": "Follow prompts."},
+            "evaluator_config": {
+                "reference_solution_markdown": ok_ref,
+                "reveal_reference_after_submit": False,
+            },
+        },
+        headers=admin_headers,
+    )
+    assert r_ok.status_code == status.HTTP_201_CREATED, r_ok.text
+
+    # Over-limit evaluator_config (> 64 KB) rejected (422)
+    too_big_eval = "x" * (65 * 1024)
+    r_big_eval = client.post(
+        "/api/v1/practice/authoring/items",
+        json={
+            "identifier": "s6-size-eval-err",
+            "topic_id": str(topic.id),
+            "question_type": "SELF_ASSESSED",
+            "title": "Eval Too Big",
+            "prompt_markdown": "Explain.",
+            "difficulty": "BEGINNER",
+            "candidate_payload": {"instructions": "Follow prompts."},
+            "evaluator_config": {
+                "reference_solution_markdown": too_big_eval,
+                "reveal_reference_after_submit": False,
+            },
+        },
+        headers=admin_headers,
+    )
+    assert r_big_eval.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
+    # Over-limit candidate_payload (> 64 KB) rejected (422)
+    r_big_cand = client.post(
+        "/api/v1/practice/authoring/items",
+        json={
+            "identifier": "s6-size-cand-err",
+            "topic_id": str(topic.id),
+            "question_type": "SELF_ASSESSED",
+            "title": "Cand Too Big",
+            "prompt_markdown": "Explain.",
+            "difficulty": "BEGINNER",
+            "candidate_payload": {"instructions": "y" * (65 * 1024)},
+            "evaluator_config": {"reveal_reference_after_submit": False},
+        },
+        headers=admin_headers,
+    )
+    assert r_big_cand.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
+
+def test_authoring_publish_and_revise_rollback_and_session_reuse(
+    authoring_env: tuple[TestClient, Session],
+) -> None:
+    client, db = authoring_env
+    admin, admin_headers = _create_user_with_headers(
+        client, db, role="admin", prefix="adm_rb"
+    )
+    _, cand_headers = _create_user_with_headers(
+        client, db, role="user", prefix="cand_rb"
+    )
+    tax = _seed_taxonomy(db)
+    topic: Topic = tax["topic"]  # type: ignore[assignment]
+    lo: LearningObjective = tax["lo"]  # type: ignore[assignment]
+
+    svc = PracticeAuthoringService(db)
+    v1 = svc.create_draft_item(
+        identifier="rb-item",
+        topic_id=topic.id,
+        learning_objective_id=lo.id,
+        question_type=PracticeQuestionType.MCQ,
+        title="Rollback Item",
+        prompt_markdown="Pick A.",
+        hint_markdown=None,
+        difficulty=LearningDifficulty.BEGINNER,
+        estimated_minutes=2,
+        candidate_payload={
+            "choices": [{"id": "a", "text": "A"}, {"id": "b", "text": "B"}],
+            "multi_select": False,
+        },
+        evaluator_config={"correct_option_ids": ["a"]},
+        explanation_markdown=None,
+        author=admin,
+    )
+
+    # Simulate DB commit failure during publish_item -> rollback leaves DRAFT unchanged
+    with (
+        patch.object(db, "commit", side_effect=RuntimeError("publish commit fail")),
+        pytest.raises(RuntimeError, match="publish commit fail"),
+    ):
+        svc.publish_item(v1.id)
+
+    reloaded_v1 = svc.get_item(v1.id)
+    assert reloaded_v1.status == ContentStatus.DRAFT
+    assert reloaded_v1.published_at is None
+
+    # Session remains reusable: publish v1 succeeds cleanly
+    published_v1 = svc.publish_item(v1.id)
+    assert published_v1.status == ContentStatus.PUBLISHED
+
+    # Simulate DB failure during revise_item -> rollback leaves no v2 draft & v1 intact
+    with (
+        patch.object(
+            svc.item_repo, "add_item", side_effect=RuntimeError("revise add fail")
+        ),
+        pytest.raises(RuntimeError, match="revise add fail"),
+    ):
+        svc.revise_item(v1.id, author=admin)
+
+    count_rows = db.execute(
+        select(func.count(PracticeItem.id)).where(PracticeItem.identifier == "rb-item")
+    ).scalar_one()
+    assert count_rows == 1
+    assert svc.get_item(v1.id).status == ContentStatus.PUBLISHED
+
+    # Publish v2 -> new session cannot explicitly pin superseded v1 (404), but can pin v2 (201)
+    v2 = svc.revise_item(v1.id, author=admin)
+    svc.publish_item(v2.id)
+
+    r_superseded = client.post(
+        "/api/v1/practice/sessions",
+        json={"practice_item_ids": [str(v1.id)]},
+        headers=cand_headers,
+    )
+    assert r_superseded.status_code == status.HTTP_404_NOT_FOUND
+
+    r_latest = client.post(
+        "/api/v1/practice/sessions",
+        json={"practice_item_ids": [str(v2.id)]},
+        headers=cand_headers,
+    )
+    assert r_latest.status_code == status.HTTP_201_CREATED

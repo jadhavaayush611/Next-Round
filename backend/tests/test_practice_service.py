@@ -453,6 +453,33 @@ def test_submit_mcq_numerical_self_assessed_and_lifecycle(tmp_path: Path) -> Non
         ).scalar_one()
         assert attempts_in_s2 == 0
 
+        # Explicit UUID selection rejects superseded PUBLISHED v1 once v2 is PUBLISHED
+        v2 = PracticeItem(
+            identifier=mcq.identifier,
+            version=2,
+            status=ContentStatus.PUBLISHED,
+            topic_id=mcq.topic_id,
+            learning_objective_id=mcq.learning_objective_id,
+            question_type=mcq.question_type,
+            title="DP State v2",
+            prompt_markdown=mcq.prompt_markdown,
+            difficulty=mcq.difficulty,
+            candidate_payload=mcq.candidate_payload,
+            evaluator_config=mcq.evaluator_config,
+            content_hash=_sha256(f"mcq-v2-{mcq.identifier}"),
+        )
+        db.add(v2)
+        db.commit()
+
+        with pytest.raises(PracticeItemNotFoundError):
+            svc.initialize_session(user1.id, practice_item_ids=[mcq.id])
+
+        # Batched list_sessions returns both sessions with items and attempts
+        listed, total_listed = svc.list_sessions(user1.id, limit=10, offset=0)
+        assert total_listed == 2
+        assert len(listed) == 2
+        assert any(len(s.attempts) == 5 for s in listed)
+
         # Isolation invariant: zero formal assessment or evidence records created
         for model in (
             AssessmentAttempt,

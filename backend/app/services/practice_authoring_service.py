@@ -14,7 +14,7 @@ from app.models.taxonomy import LearningObjective, Subject, Topic
 from app.models.user import User
 from app.repositories.practice import PracticeItemRepository
 from app.schemas.learning_content import validate_identifier_slug, validate_safe_text
-from app.schemas.task_submission import canonical_json_dumps
+from app.schemas.task_submission import calculate_payload_bytes, canonical_json_dumps
 from app.services.evaluators.contracts import EvaluatorConfigError
 from app.services.evaluators.mcq import (
     validate_mcq_candidate_payload,
@@ -32,6 +32,8 @@ from app.services.evaluators.self_assessed import (
 MAX_PROMPT_BYTES = 64 * 1024  # 64 KB
 MAX_HINT_BYTES = 16 * 1024  # 16 KB
 MAX_EXPLANATION_BYTES = 64 * 1024  # 64 KB
+MAX_CANDIDATE_PAYLOAD_BYTES = 64 * 1024  # 64 KB
+MAX_EVALUATOR_CONFIG_BYTES = 64 * 1024  # 64 KB
 MAX_ESTIMATED_MINUTES = 480
 
 _FORBIDDEN_CANDIDATE_KEYS: frozenset[str] = frozenset(
@@ -714,6 +716,19 @@ class PracticeAuthoringService:
             raise PracticeAuthoringValidationError(
                 f"Payload is not strictly JSON compliant: {exc}"
             ) from exc
+
+        cand_bytes = calculate_payload_bytes(candidate_payload)
+        if cand_bytes > MAX_CANDIDATE_PAYLOAD_BYTES:
+            raise PracticeAuthoringValidationError(
+                f"candidate_payload size ({cand_bytes} bytes) exceeds maximum allowed "
+                f"({MAX_CANDIDATE_PAYLOAD_BYTES} bytes)."
+            )
+        eval_bytes = calculate_payload_bytes(evaluator_config)
+        if eval_bytes > MAX_EVALUATOR_CONFIG_BYTES:
+            raise PracticeAuthoringValidationError(
+                f"evaluator_config size ({eval_bytes} bytes) exceeds maximum allowed "
+                f"({MAX_EVALUATOR_CONFIG_BYTES} bytes)."
+            )
 
         forbidden_present = _FORBIDDEN_CANDIDATE_KEYS & set(candidate_payload.keys())
         if forbidden_present:
