@@ -13,6 +13,7 @@ from app.api.endpoints import (
     learning,
     learning_authoring,
     practice,
+    practice_authoring,
     resumes,
     reviews,
     taxonomy,
@@ -109,6 +110,11 @@ api_router.include_router(
 )
 
 # Candidate Practice Engine (Phase 6.4)
+api_router.include_router(
+    practice_authoring.router,
+    prefix="/practice/authoring",
+    tags=["practice-authoring"],
+)
 api_router.include_router(
     practice.router,
     prefix="/practice",

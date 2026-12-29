@@ -50,7 +50,16 @@ class PracticeItemRepository(BaseRepository[PracticeItem]):
             )
         )
 
-    def get_by_id(self, item_id: uuid.UUID) -> PracticeItem | None:
+    def _apply_for_update(self, stmt: Any) -> Any:
+        stmt = stmt.execution_options(populate_existing=True)
+        bind = self.db.get_bind()
+        if bind is not None and bind.dialect.name == "postgresql":
+            return stmt.with_for_update()
+        return stmt
+
+    def get_by_id(
+        self, item_id: uuid.UUID, *, for_update: bool = False
+    ) -> PracticeItem | None:
         stmt = (
             select(self.model)
             .options(
@@ -59,7 +68,68 @@ class PracticeItemRepository(BaseRepository[PracticeItem]):
             )
             .where(self.model.id == item_id)
         )
+        if for_update:
+            stmt = self._apply_for_update(stmt)
         return self.db.execute(stmt).scalar_one_or_none()
+
+    def get_max_version(self, identifier: str) -> int:
+        cleaned = identifier.strip().lower()
+        stmt = select(func.max(self.model.version)).where(
+            func.lower(self.model.identifier) == cleaned
+        )
+        res = self.db.execute(stmt).scalar_one_or_none()
+        return res if res is not None else 0
+
+    def add_item(self, item: PracticeItem) -> PracticeItem:
+        self.db.add(item)
+        self.db.flush()
+        return item
+
+    def list_authored(
+        self,
+        *,
+        identifier: str | None = None,
+        status: ContentStatus | None = None,
+        topic_id: uuid.UUID | None = None,
+        question_type: PracticeQuestionType | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[PracticeItem], int]:
+        base_stmt = select(self.model).options(
+            selectinload(self.model.topic).selectinload(Topic.subject),
+            selectinload(self.model.learning_objective),
+        )
+        count_stmt = select(func.count(self.model.id))
+
+        if identifier is not None:
+            cleaned = identifier.strip().lower()
+            base_stmt = base_stmt.where(func.lower(self.model.identifier) == cleaned)
+            count_stmt = count_stmt.where(func.lower(self.model.identifier) == cleaned)
+        if status is not None:
+            base_stmt = base_stmt.where(self.model.status == status)
+            count_stmt = count_stmt.where(self.model.status == status)
+        if topic_id is not None:
+            base_stmt = base_stmt.where(self.model.topic_id == topic_id)
+            count_stmt = count_stmt.where(self.model.topic_id == topic_id)
+        if question_type is not None:
+            base_stmt = base_stmt.where(self.model.question_type == question_type)
+            count_stmt = count_stmt.where(self.model.question_type == question_type)
+
+        total = self.db.execute(count_stmt).scalar_one() or 0
+        rows = (
+            self.db.execute(
+                base_stmt.order_by(
+                    self.model.identifier.asc(),
+                    self.model.version.desc(),
+                    self.model.id.asc(),
+                )
+                .limit(limit)
+                .offset(offset)
+            )
+            .scalars()
+            .all()
+        )
+        return list(rows), int(total)
 
     def get_published_by_id(self, item_id: uuid.UUID) -> PracticeItem | None:
         stmt = self._active_taxonomy_filter(
