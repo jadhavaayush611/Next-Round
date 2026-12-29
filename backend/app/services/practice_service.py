@@ -214,6 +214,41 @@ class PracticeService:
         self.evaluation_repo = PracticeEvaluationRepository(db)
 
     # ==========================================================================
+    # Discovery
+    # ==========================================================================
+
+    def list_published_items(
+        self,
+        *,
+        discipline_id: uuid.UUID | None = None,
+        subject_id: uuid.UUID | None = None,
+        topic_id: uuid.UUID | None = None,
+        learning_objective_id: uuid.UUID | None = None,
+        question_type: PracticeQuestionType | None = None,
+        difficulty: LearningDifficulty | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[PracticeItemView], int]:
+        """List eligible latest PUBLISHED practice items with candidate-safe views."""
+        self._validate_taxonomy_context(
+            discipline_id=discipline_id,
+            subject_id=subject_id,
+            topic_id=topic_id,
+            learning_objective_id=learning_objective_id,
+        )
+        items, total = self.item_repo.list_eligible_published_paginated(
+            discipline_id=discipline_id,
+            subject_id=subject_id,
+            topic_id=topic_id,
+            learning_objective_id=learning_objective_id,
+            question_type=question_type,
+            difficulty=difficulty,
+            limit=limit,
+            offset=offset,
+        )
+        return [self._to_item_view(item) for item in items], total
+
+    # ==========================================================================
     # Session Initialization
     # ==========================================================================
 

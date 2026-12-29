@@ -99,7 +99,7 @@ class PracticeItemRepository(BaseRepository[PracticeItem]):
         by_id = {row.id: row for row in rows}
         return [by_id[item_id] for item_id in item_ids if item_id in by_id]
 
-    def list_eligible_published(
+    def _build_eligible_published_stmt(
         self,
         *,
         discipline_id: uuid.UUID | None = None,
@@ -109,12 +109,7 @@ class PracticeItemRepository(BaseRepository[PracticeItem]):
         skill_id: uuid.UUID | None = None,
         question_type: PracticeQuestionType | None = None,
         difficulty: LearningDifficulty | None = None,
-        limit: int = 10,
-    ) -> list[PracticeItem]:
-        """
-        List latest PUBLISHED PracticeItem version per identifier matching
-        the requested filters and active taxonomy, in deterministic order.
-        """
+    ) -> Any:
         latest_pub_subq = (
             select(
                 self.model.identifier.label("sub_identifier"),
@@ -161,14 +156,82 @@ class PracticeItemRepository(BaseRepository[PracticeItem]):
             stmt = stmt.where(self.model.question_type == question_type)
         if difficulty is not None:
             stmt = stmt.where(self.model.difficulty == difficulty)
+        return stmt
 
-        stmt = stmt.order_by(
-            self.model.identifier.asc(),
-            self.model.version.desc(),
-            self.model.id.asc(),
-        ).limit(limit)
+    def list_eligible_published(
+        self,
+        *,
+        discipline_id: uuid.UUID | None = None,
+        subject_id: uuid.UUID | None = None,
+        topic_id: uuid.UUID | None = None,
+        learning_objective_id: uuid.UUID | None = None,
+        skill_id: uuid.UUID | None = None,
+        question_type: PracticeQuestionType | None = None,
+        difficulty: LearningDifficulty | None = None,
+        limit: int = 10,
+    ) -> list[PracticeItem]:
+        """
+        List latest PUBLISHED PracticeItem version per identifier matching
+        the requested filters and active taxonomy, in deterministic order.
+        """
+        stmt = (
+            self._build_eligible_published_stmt(
+                discipline_id=discipline_id,
+                subject_id=subject_id,
+                topic_id=topic_id,
+                learning_objective_id=learning_objective_id,
+                skill_id=skill_id,
+                question_type=question_type,
+                difficulty=difficulty,
+            )
+            .order_by(
+                self.model.identifier.asc(),
+                self.model.version.desc(),
+                self.model.id.asc(),
+            )
+            .limit(limit)
+        )
 
         return list(self.db.execute(stmt).scalars().all())
+
+    def list_eligible_published_paginated(
+        self,
+        *,
+        discipline_id: uuid.UUID | None = None,
+        subject_id: uuid.UUID | None = None,
+        topic_id: uuid.UUID | None = None,
+        learning_objective_id: uuid.UUID | None = None,
+        skill_id: uuid.UUID | None = None,
+        question_type: PracticeQuestionType | None = None,
+        difficulty: LearningDifficulty | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[PracticeItem], int]:
+        base_stmt = self._build_eligible_published_stmt(
+            discipline_id=discipline_id,
+            subject_id=subject_id,
+            topic_id=topic_id,
+            learning_objective_id=learning_objective_id,
+            skill_id=skill_id,
+            question_type=question_type,
+            difficulty=difficulty,
+        )
+        count_stmt = select(func.count()).select_from(base_stmt.subquery())
+        total = self.db.execute(count_stmt).scalar_one() or 0
+        items = (
+            self.db.execute(
+                base_stmt.order_by(
+                    self.model.identifier.asc(),
+                    self.model.version.desc(),
+                    self.model.id.asc(),
+                )
+                .limit(limit)
+                .offset(offset)
+            )
+            .scalars()
+            .all()
+        )
+        return list(items), int(total)
 
 
 class PracticeSessionRepository(BaseRepository[PracticeSession]):
