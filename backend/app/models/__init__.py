@@ -44,6 +44,17 @@ from app.models.learning_content import (
     StudyMaterial,
     StudyMaterialType,
 )
+from app.models.practice import (
+    PracticeAttempt,
+    PracticeAttemptStatus,
+    PracticeEvaluation,
+    PracticeItem,
+    PracticeOutcome,
+    PracticeQuestionType,
+    PracticeSession,
+    PracticeSessionItem,
+    PracticeSessionStatus,
+)
 from app.models.resume import Resume, ResumeStatus
 from app.models.resume_parse import ParseStatus, ResumeParse
 from app.models.role_requirement import (
@@ -143,4 +154,13 @@ __all__ = [
     "StudyMaterial",
     "ExternalResource",
     "ExternalResourceTopic",
+    "PracticeQuestionType",
+    "PracticeSessionStatus",
+    "PracticeAttemptStatus",
+    "PracticeOutcome",
+    "PracticeItem",
+    "PracticeSession",
+    "PracticeSessionItem",
+    "PracticeAttempt",
+    "PracticeEvaluation",
 ]
