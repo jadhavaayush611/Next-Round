@@ -64,6 +64,15 @@ from app.models.role_requirement import (
     RoleRequirement,
 )
 from app.models.skill import Skill
+from app.models.study_plan import (
+    PlannedActivity,
+    PlannedActivityStatus,
+    PlannedActivityType,
+    StudyPlan,
+    StudyPlanStatus,
+    StudyPlanTopic,
+    StudyPlanTopicStatus,
+)
 from app.models.task_submission import TaskSubmission, TaskSubmissionStatus
 from app.models.taxonomy import (
     DisciplineSubject,
@@ -163,4 +172,11 @@ __all__ = [
     "PracticeSessionItem",
     "PracticeAttempt",
     "PracticeEvaluation",
+    "StudyPlanStatus",
+    "StudyPlanTopicStatus",
+    "PlannedActivityType",
+    "PlannedActivityStatus",
+    "StudyPlan",
+    "StudyPlanTopic",
+    "PlannedActivity",
 ]

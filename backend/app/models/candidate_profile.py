@@ -11,6 +11,7 @@ from app.db.session import Base
 if TYPE_CHECKING:
     from app.models.candidate_discipline import CandidateDiscipline
     from app.models.candidate_target import CandidateTarget
+    from app.models.study_plan import StudyPlan
     from app.models.user import User
 
 
@@ -63,4 +64,9 @@ class CandidateProfile(Base):
         back_populates="candidate_profile",
         cascade="all, delete-orphan",
         order_by="CandidateDiscipline.created_at.asc()",
+    )
+    study_plans: Mapped[list["StudyPlan"]] = relationship(
+        "StudyPlan",
+        back_populates="candidate_profile",
+        order_by="StudyPlan.created_at.desc()",
     )
