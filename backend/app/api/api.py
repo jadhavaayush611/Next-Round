@@ -18,6 +18,7 @@ from app.api.endpoints import (
     preparation,
     resumes,
     reviews,
+    study_plans,
     taxonomy,
     users,
 )
@@ -133,4 +134,11 @@ api_router.include_router(
     preparation.router,
     prefix="/preparation",
     tags=["preparation"],
+)
+
+# Candidate Study Planning (Phase 6.7.3)
+api_router.include_router(
+    study_plans.router,
+    prefix="/study-plans",
+    tags=["study-plans"],
 )
