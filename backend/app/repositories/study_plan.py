@@ -1,9 +1,10 @@
 import uuid
 from collections.abc import Collection
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import String, and_, case, cast, func, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.models.learning_content import (
@@ -17,7 +18,13 @@ from app.models.learning_content import (
     StudyMaterial,
     StudyMaterialType,
 )
-from app.models.practice import PracticeItem, PracticeQuestionType
+from app.models.practice import (
+    PracticeAttempt,
+    PracticeEvaluation,
+    PracticeItem,
+    PracticeOutcome,
+    PracticeQuestionType,
+)
 from app.models.study_plan import (
     PlannedActivity,
     StudyPlan,
@@ -78,6 +85,26 @@ class CatalogReferenceBatch:
     study_materials: dict[uuid.UUID, StudyMaterialReferenceRow]
     external_resources: dict[uuid.UUID, ExternalResourceReferenceRow]
     practice_items: dict[uuid.UUID, PracticeItemReferenceRow]
+
+
+@dataclass(frozen=True)
+class LogicalPracticeProgressRow:
+    item_identifier: str
+    submitted_attempts_count: int
+    evaluated_attempts_count: int
+    awaiting_evaluation: bool
+    latest_attempt_at: datetime | None
+    latest_attempt_has_evaluation: bool
+    latest_attempt_outcome: PracticeOutcome | None
+    latest_objective_outcome: PracticeOutcome | None
+    self_assessed_completed: bool
+
+
+@dataclass(frozen=True)
+class PracticeProgressBatch:
+    logical_by_identifier: dict[str, LogicalPracticeProgressRow]
+    exact_version_counts: dict[uuid.UUID, int]
+    max_published_version_by_identifier: dict[str, int]
 
 
 # ==============================================================================
@@ -404,4 +431,217 @@ class StudyPlanRepository(BaseRepository[StudyPlan]):
             study_materials=study_materials,
             external_resources=external_resources,
             practice_items=practice_items,
+        )
+
+    def fetch_practice_progress_batch(
+        self,
+        *,
+        user_id: uuid.UUID,
+        item_identifiers: Collection[str] = (),
+        exact_item_ids: Collection[uuid.UUID] = (),
+    ) -> PracticeProgressBatch:
+        """
+        Batch-fetch candidate-scoped practice progress for planned PracticeItem
+        references. Strictly filters by user_id and returns logical-identifier
+        history, per-item exact-version attempt counts (grouped by practice_item_id),
+        and latest published version numbers using at most 3 bounded SQL queries.
+        """
+        normalized_identifiers = list(
+            dict.fromkeys(
+                ident.strip().lower() for ident in item_identifiers if ident.strip()
+            )
+        )
+        unique_exact_ids = list(dict.fromkeys(exact_item_ids))
+
+        logical_by_identifier: dict[str, LogicalPracticeProgressRow] = {}
+        max_published_version_by_identifier: dict[str, int] = {}
+
+        if normalized_identifiers:
+            lower_ident = func.lower(PracticeItem.identifier)
+            rn_expr = (
+                func.row_number()
+                .over(
+                    partition_by=lower_ident,
+                    order_by=(
+                        PracticeAttempt.submitted_at.desc(),
+                        PracticeAttempt.created_at.desc(),
+                        PracticeAttempt.attempt_number.desc(),
+                        PracticeAttempt.id.desc(),
+                    ),
+                )
+                .label("rn")
+            )
+            obj_rn_expr = (
+                func.row_number()
+                .over(
+                    partition_by=(
+                        lower_ident,
+                        PracticeEvaluation.is_objectively_evaluable,
+                    ),
+                    order_by=(
+                        PracticeAttempt.submitted_at.desc(),
+                        PracticeAttempt.created_at.desc(),
+                        PracticeAttempt.attempt_number.desc(),
+                        PracticeAttempt.id.desc(),
+                    ),
+                )
+                .label("type_rn")
+            )
+
+            ranked_cte = (
+                select(
+                    lower_ident.label("item_identifier"),
+                    PracticeAttempt.submitted_at.label("submitted_at"),
+                    PracticeEvaluation.id.label("evaluation_id"),
+                    PracticeEvaluation.outcome.label("outcome"),
+                    PracticeEvaluation.is_objectively_evaluable.label(
+                        "is_objectively_evaluable"
+                    ),
+                    rn_expr,
+                    obj_rn_expr,
+                )
+                .join(PracticeItem, PracticeItem.id == PracticeAttempt.practice_item_id)
+                .outerjoin(
+                    PracticeEvaluation,
+                    PracticeEvaluation.attempt_id == PracticeAttempt.id,
+                )
+                .where(
+                    PracticeAttempt.user_id == user_id,
+                    lower_ident.in_(normalized_identifiers),
+                )
+                .cte("sp_ranked_practice_attempts")
+            )
+
+            logical_stmt = select(
+                ranked_cte.c.item_identifier,
+                func.count().label("submitted_attempts_count"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (ranked_cte.c.evaluation_id.is_not(None), 1),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("evaluated_attempts_count"),
+                func.coalesce(
+                    func.sum(
+                        case(
+                            (
+                                and_(
+                                    ranked_cte.c.is_objectively_evaluable.is_(False),
+                                    ranked_cte.c.outcome
+                                    == PracticeOutcome.SELF_COMPLETED,
+                                ),
+                                1,
+                            ),
+                            else_=0,
+                        )
+                    ),
+                    0,
+                ).label("self_assessed_attempts_count"),
+                func.max(
+                    case(
+                        (ranked_cte.c.rn == 1, ranked_cte.c.submitted_at),
+                        else_=None,
+                    )
+                ).label("latest_attempt_at"),
+                func.max(
+                    case(
+                        (
+                            ranked_cte.c.rn == 1,
+                            case(
+                                (ranked_cte.c.evaluation_id.is_not(None), 1),
+                                else_=0,
+                            ),
+                        ),
+                        else_=None,
+                    )
+                ).label("latest_has_eval"),
+                func.max(
+                    case(
+                        (
+                            ranked_cte.c.rn == 1,
+                            cast(ranked_cte.c.outcome, String),
+                        ),
+                        else_=None,
+                    )
+                ).label("latest_outcome_str"),
+                func.max(
+                    case(
+                        (
+                            and_(
+                                ranked_cte.c.is_objectively_evaluable.is_(True),
+                                ranked_cte.c.type_rn == 1,
+                            ),
+                            cast(ranked_cte.c.outcome, String),
+                        ),
+                        else_=None,
+                    )
+                ).label("latest_obj_outcome_str"),
+            ).group_by(ranked_cte.c.item_identifier)
+
+            for r in self.db.execute(logical_stmt).all():
+                submitted_count = int(r.submitted_attempts_count or 0)
+                evaluated_count = int(r.evaluated_attempts_count or 0)
+                self_count = int(r.self_assessed_attempts_count or 0)
+                latest_outcome = (
+                    PracticeOutcome(r.latest_outcome_str)
+                    if r.latest_outcome_str is not None
+                    else None
+                )
+                latest_obj_outcome = (
+                    PracticeOutcome(r.latest_obj_outcome_str)
+                    if r.latest_obj_outcome_str is not None
+                    else None
+                )
+                logical_by_identifier[r.item_identifier] = LogicalPracticeProgressRow(
+                    item_identifier=r.item_identifier,
+                    submitted_attempts_count=submitted_count,
+                    evaluated_attempts_count=evaluated_count,
+                    awaiting_evaluation=submitted_count > evaluated_count,
+                    latest_attempt_at=r.latest_attempt_at,
+                    latest_attempt_has_evaluation=bool(r.latest_has_eval),
+                    latest_attempt_outcome=latest_outcome,
+                    latest_objective_outcome=latest_obj_outcome,
+                    self_assessed_completed=self_count > 0,
+                )
+
+            max_pub_stmt = (
+                select(
+                    lower_ident.label("item_identifier"),
+                    func.max(PracticeItem.version).label("max_version"),
+                )
+                .where(
+                    lower_ident.in_(normalized_identifiers),
+                    PracticeItem.status == ContentStatus.PUBLISHED,
+                )
+                .group_by(lower_ident)
+            )
+            for mr in self.db.execute(max_pub_stmt).all():
+                if mr.max_version is not None:
+                    max_published_version_by_identifier[mr.item_identifier] = int(
+                        mr.max_version
+                    )
+
+        exact_version_counts: dict[uuid.UUID, int] = {}
+        if unique_exact_ids:
+            exact_stmt = (
+                select(
+                    PracticeAttempt.practice_item_id,
+                    func.count(PracticeAttempt.id).label("attempt_count"),
+                )
+                .where(
+                    PracticeAttempt.user_id == user_id,
+                    PracticeAttempt.practice_item_id.in_(unique_exact_ids),
+                )
+                .group_by(PracticeAttempt.practice_item_id)
+            )
+            for er in self.db.execute(exact_stmt).all():
+                exact_version_counts[er.practice_item_id] = int(er.attempt_count or 0)
+
+        return PracticeProgressBatch(
+            logical_by_identifier=logical_by_identifier,
+            exact_version_counts=exact_version_counts,
+            max_published_version_by_identifier=max_published_version_by_identifier,
         )

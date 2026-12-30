@@ -9,7 +9,7 @@ from app.models.learning_content import (
     ResourceAvailabilityStatus,
     StudyMaterialType,
 )
-from app.models.practice import PracticeQuestionType
+from app.models.practice import PracticeOutcome, PracticeQuestionType
 from app.models.study_plan import (
     PlannedActivityStatus,
     PlannedActivityType,
@@ -18,6 +18,15 @@ from app.models.study_plan import (
 )
 from app.models.taxonomy import PrerequisiteType
 from app.schemas.learning_content import validate_safe_text
+from app.services.study_plan_progress_service import (
+    PlannedActivityProgressView,
+    PracticeActivityProgressView,
+    PracticeTrackingStatus,
+    StudyPlanOverallProgressSummaryView,
+    StudyPlanProgressView,
+    StudyPlanTopicProgressSummaryView,
+    StudyPlanTopicProgressView,
+)
 from app.services.study_plan_service import (
     PlannedActivityCatalogSummaryView,
     PlannedActivityView,
@@ -408,4 +417,257 @@ class StudyPlanResponse(BaseModel):
                 PrerequisiteAdvisoryResponse.from_view(a)
                 for a in view.prerequisite_advisories
             ],
+        )
+
+
+# ==============================================================================
+# Study Plan Progress Integration Response Schemas (Phase 6.7.4)
+# ==============================================================================
+
+
+class PracticeActivityProgressResponse(BaseModel):
+    """Derived actual practice telemetry for a planned PRACTICE_ITEM."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tracking_status: PracticeTrackingStatus
+    has_attempt: bool
+    submitted_attempts_count: int
+    exact_version_attempts_count: int
+    latest_attempt_at: datetime | None = None
+    latest_attempt_outcome: PracticeOutcome | None = None
+    latest_objective_outcome: PracticeOutcome | None = None
+    self_assessed_completed: bool
+    awaiting_evaluation: bool
+    is_historical_reference: bool
+
+    @field_validator("latest_attempt_at")
+    @classmethod
+    def _normalize_dt(cls, v: datetime | None) -> datetime | None:
+        return _ensure_utc(v) if v is not None else None
+
+    @classmethod
+    def from_view(
+        cls, view: PracticeActivityProgressView
+    ) -> "PracticeActivityProgressResponse":
+        return cls(
+            tracking_status=view.tracking_status,
+            has_attempt=view.has_attempt,
+            submitted_attempts_count=view.submitted_attempts_count,
+            exact_version_attempts_count=view.exact_version_attempts_count,
+            latest_attempt_at=view.latest_attempt_at,
+            latest_attempt_outcome=view.latest_attempt_outcome,
+            latest_objective_outcome=view.latest_objective_outcome,
+            self_assessed_completed=view.self_assessed_completed,
+            awaiting_evaluation=view.awaiting_evaluation,
+            is_historical_reference=view.is_historical_reference,
+        )
+
+
+class PlannedActivityProgressResponse(BaseModel):
+    """Three-way view of planned state, candidate completion, and actual practice."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: uuid.UUID
+    study_plan_topic_id: uuid.UUID
+    activity_type: PlannedActivityType
+    activity_reference_id: uuid.UUID
+    week_number: int
+    estimated_minutes: int | None = None
+    status: PlannedActivityStatus
+    candidate_completed_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+    catalog_summary: PlannedActivityCatalogSummaryResponse
+    actual_practice: PracticeActivityProgressResponse | None = None
+
+    @field_validator("created_at", "updated_at")
+    @classmethod
+    def _normalize_required_dt(cls, v: datetime) -> datetime:
+        return _ensure_utc(v)
+
+    @field_validator("candidate_completed_at")
+    @classmethod
+    def _normalize_optional_dt(cls, v: datetime | None) -> datetime | None:
+        return _ensure_utc(v) if v is not None else None
+
+    @classmethod
+    def from_view(
+        cls, view: PlannedActivityProgressView
+    ) -> "PlannedActivityProgressResponse":
+        return cls(
+            id=view.id,
+            study_plan_topic_id=view.study_plan_topic_id,
+            activity_type=view.activity_type,
+            activity_reference_id=view.activity_reference_id,
+            week_number=view.week_number,
+            estimated_minutes=view.estimated_minutes,
+            status=view.status,
+            candidate_completed_at=view.candidate_completed_at,
+            created_at=view.created_at,
+            updated_at=view.updated_at,
+            catalog_summary=PlannedActivityCatalogSummaryResponse.from_view(
+                view.catalog_summary
+            ),
+            actual_practice=(
+                PracticeActivityProgressResponse.from_view(view.actual_practice)
+                if view.actual_practice is not None
+                else None
+            ),
+        )
+
+
+class StudyPlanTopicProgressSummaryResponse(BaseModel):
+    """Factual activity and practice counts for a topic."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    total_activities: int
+    candidate_completed_activities: int
+    skipped_activities: int
+    practice_items_total: int
+    practice_items_attempted: int
+    practice_items_objective_correct: int
+
+    @classmethod
+    def from_view(
+        cls, view: StudyPlanTopicProgressSummaryView
+    ) -> "StudyPlanTopicProgressSummaryResponse":
+        return cls(
+            total_activities=view.total_activities,
+            candidate_completed_activities=view.candidate_completed_activities,
+            skipped_activities=view.skipped_activities,
+            practice_items_total=view.practice_items_total,
+            practice_items_attempted=view.practice_items_attempted,
+            practice_items_objective_correct=view.practice_items_objective_correct,
+        )
+
+
+class StudyPlanTopicProgressResponse(BaseModel):
+    """Topic-level progress integration response."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: uuid.UUID
+    study_plan_id: uuid.UUID
+    topic_id: uuid.UUID
+    topic_identifier: str
+    topic_name: str
+    topic_is_active: bool
+    order_index: int
+    status: StudyPlanTopicStatus
+    created_at: datetime
+    updated_at: datetime
+    progress_summary: StudyPlanTopicProgressSummaryResponse
+    activities: list[PlannedActivityProgressResponse] = Field(default_factory=list)
+
+    @field_validator("created_at", "updated_at")
+    @classmethod
+    def _normalize_dt(cls, v: datetime) -> datetime:
+        return _ensure_utc(v)
+
+    @classmethod
+    def from_view(
+        cls, view: StudyPlanTopicProgressView
+    ) -> "StudyPlanTopicProgressResponse":
+        return cls(
+            id=view.id,
+            study_plan_id=view.study_plan_id,
+            topic_id=view.topic_id,
+            topic_identifier=view.topic_identifier,
+            topic_name=view.topic_name,
+            topic_is_active=view.topic_is_active,
+            order_index=view.order_index,
+            status=view.status,
+            created_at=view.created_at,
+            updated_at=view.updated_at,
+            progress_summary=StudyPlanTopicProgressSummaryResponse.from_view(
+                view.progress_summary
+            ),
+            activities=[
+                PlannedActivityProgressResponse.from_view(a) for a in view.activities
+            ],
+        )
+
+
+class StudyPlanOverallProgressSummaryResponse(BaseModel):
+    """Factual activity and practice counts across an entire study plan."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    total_topics: int
+    topics_completed_by_candidate: int
+    total_activities: int
+    candidate_completed_activities: int
+    skipped_activities: int
+    practice_items_total: int
+    practice_items_attempted: int
+    practice_items_objective_correct: int
+
+    @classmethod
+    def from_view(
+        cls, view: StudyPlanOverallProgressSummaryView
+    ) -> "StudyPlanOverallProgressSummaryResponse":
+        return cls(
+            total_topics=view.total_topics,
+            topics_completed_by_candidate=view.topics_completed_by_candidate,
+            total_activities=view.total_activities,
+            candidate_completed_activities=view.candidate_completed_activities,
+            skipped_activities=view.skipped_activities,
+            practice_items_total=view.practice_items_total,
+            practice_items_attempted=view.practice_items_attempted,
+            practice_items_objective_correct=view.practice_items_objective_correct,
+        )
+
+
+class StudyPlanProgressResponse(BaseModel):
+    """Read-only study plan progress integration response."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: uuid.UUID
+    candidate_profile_id: uuid.UUID
+    title: str
+    description: str | None = None
+    start_date: date
+    target_date: date | None = None
+    weekly_study_minutes: int | None = None
+    status: StudyPlanStatus
+    created_at: datetime
+    updated_at: datetime
+    progress_summary: StudyPlanOverallProgressSummaryResponse
+    topics: list[StudyPlanTopicProgressResponse] = Field(default_factory=list)
+    prerequisite_advisories: list[PrerequisiteAdvisoryResponse] = Field(
+        default_factory=list
+    )
+    disclaimers: list[str] = Field(default_factory=list)
+
+    @field_validator("created_at", "updated_at")
+    @classmethod
+    def _normalize_dt(cls, v: datetime) -> datetime:
+        return _ensure_utc(v)
+
+    @classmethod
+    def from_view(cls, view: StudyPlanProgressView) -> "StudyPlanProgressResponse":
+        return cls(
+            id=view.id,
+            candidate_profile_id=view.candidate_profile_id,
+            title=view.title,
+            description=view.description,
+            start_date=view.start_date,
+            target_date=view.target_date,
+            weekly_study_minutes=view.weekly_study_minutes,
+            status=view.status,
+            created_at=view.created_at,
+            updated_at=view.updated_at,
+            progress_summary=StudyPlanOverallProgressSummaryResponse.from_view(
+                view.progress_summary
+            ),
+            topics=[StudyPlanTopicProgressResponse.from_view(t) for t in view.topics],
+            prerequisite_advisories=[
+                PrerequisiteAdvisoryResponse.from_view(a)
+                for a in view.prerequisite_advisories
+            ],
+            disclaimers=list(view.disclaimers),
         )

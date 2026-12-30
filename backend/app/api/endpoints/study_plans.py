@@ -15,6 +15,7 @@ from app.schemas.study_plan import (
     PlannedActivityUpdateRequest,
     StudyPlanCreateRequest,
     StudyPlanListResponse,
+    StudyPlanProgressResponse,
     StudyPlanResponse,
     StudyPlanSummaryResponse,
     StudyPlanTopicCreateRequest,
@@ -23,6 +24,7 @@ from app.schemas.study_plan import (
     StudyPlanTopicUpdateRequest,
     StudyPlanUpdateRequest,
 )
+from app.services.study_plan_progress_service import StudyPlanProgressService
 from app.services.study_plan_service import (
     PlannedActivityNotFoundError,
     PlannedActivityReferenceNotFoundError,
@@ -45,6 +47,13 @@ def get_study_plan_service(
 ) -> StudyPlanService:
     """FastAPI dependency provider for StudyPlanService."""
     return StudyPlanService(db)
+
+
+def get_study_plan_progress_service(
+    db: Session = Depends(get_db),
+) -> StudyPlanProgressService:
+    """FastAPI dependency provider for StudyPlanProgressService."""
+    return StudyPlanProgressService(db)
 
 
 def _map_study_plan_error(err: StudyPlanError) -> HTTPException:
@@ -160,6 +169,24 @@ def get_study_plan(
     except StudyPlanError as err:
         raise _map_study_plan_error(err) from err
     return StudyPlanResponse.from_view(view)
+
+
+@router.get(
+    "/{plan_id}/progress",
+    response_model=StudyPlanProgressResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Get read-only study plan progress and actual practice activity",
+)
+def get_study_plan_progress(
+    plan_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    service: StudyPlanProgressService = Depends(get_study_plan_progress_service),
+) -> StudyPlanProgressResponse:
+    try:
+        view = service.get_plan_progress(current_user.id, plan_id)
+    except StudyPlanError as err:
+        raise _map_study_plan_error(err) from err
+    return StudyPlanProgressResponse.from_view(view)
 
 
 @router.patch(
