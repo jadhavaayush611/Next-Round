@@ -1,4 +1,5 @@
 import uuid
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -582,6 +583,32 @@ class PracticeAnalyticsRepository:
     # ==========================================================================
     # 2. Topic Rollups
     # ==========================================================================
+
+    def get_topic_metrics_by_ids(
+        self,
+        user_id: uuid.UUID,
+        topic_ids: Collection[uuid.UUID],
+    ) -> dict[uuid.UUID, PracticeMetricsRow]:
+        """
+        Batch-fetch PracticeMetricsRow for an explicit set of topic_ids in 1 query,
+        without global pagination limits.
+        """
+        unique_topic_ids = list(dict.fromkeys(topic_ids))
+        if not unique_topic_ids:
+            return {}
+
+        cte = self._ranked_attempts_cte(user_id)
+        stmt = (
+            select(
+                cte.c.topic_id.label("m_topic_id"),
+                *self._metric_columns(cte),
+            )
+            .where(cte.c.topic_id.in_(unique_topic_ids))
+            .group_by(cte.c.topic_id)
+        )
+        rows = self.db.execute(stmt).all()
+        by_tid = {row.m_topic_id: _row_to_metrics(row) for row in rows}
+        return {tid: by_tid.get(tid, _empty_metrics()) for tid in unique_topic_ids}
 
     def get_topic_rollups(
         self,

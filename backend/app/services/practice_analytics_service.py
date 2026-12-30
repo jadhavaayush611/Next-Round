@@ -153,6 +153,36 @@ class SubjectAnalyticsView:
     practice: PracticePerformanceView
 
 
+def to_practice_performance_view(m: PracticeMetricsRow) -> PracticePerformanceView:
+    """Convert raw PracticeMetricsRow into candidate-safe PracticePerformanceView."""
+    attempt_acc = (
+        round(m.correct_attempts / m.objective_attempts_total, 4)
+        if m.objective_attempts_total > 0
+        else None
+    )
+    item_latest_acc = (
+        round(m.objective_items_latest_correct / m.objective_items_attempted, 4)
+        if m.objective_items_attempted > 0
+        else None
+    )
+    return PracticePerformanceView(
+        attempted_items_count=m.attempted_items_count,
+        objective_items_attempted=m.objective_items_attempted,
+        objective_items_latest_correct=m.objective_items_latest_correct,
+        objective_items_latest_partial=m.objective_items_latest_partial,
+        objective_items_latest_incorrect=m.objective_items_latest_incorrect,
+        objective_attempts_total=m.objective_attempts_total,
+        correct_attempts=m.correct_attempts,
+        partially_correct_attempts=m.partially_correct_attempts,
+        incorrect_attempts=m.incorrect_attempts,
+        objective_attempt_accuracy=attempt_acc,
+        objective_item_latest_accuracy=item_latest_acc,
+        self_assessed_items_completed=m.self_assessed_items_completed,
+        self_assessed_attempts_count=m.self_assessed_attempts_count,
+        last_practiced_at=m.last_practiced_at,
+    )
+
+
 # ==============================================================================
 # Service Implementation
 # ==============================================================================
@@ -428,32 +458,7 @@ class PracticeAnalyticsService:
 
     @staticmethod
     def _to_performance_view(m: PracticeMetricsRow) -> PracticePerformanceView:
-        attempt_acc = (
-            round(m.correct_attempts / m.objective_attempts_total, 4)
-            if m.objective_attempts_total > 0
-            else None
-        )
-        item_latest_acc = (
-            round(m.objective_items_latest_correct / m.objective_items_attempted, 4)
-            if m.objective_items_attempted > 0
-            else None
-        )
-        return PracticePerformanceView(
-            attempted_items_count=m.attempted_items_count,
-            objective_items_attempted=m.objective_items_attempted,
-            objective_items_latest_correct=m.objective_items_latest_correct,
-            objective_items_latest_partial=m.objective_items_latest_partial,
-            objective_items_latest_incorrect=m.objective_items_latest_incorrect,
-            objective_attempts_total=m.objective_attempts_total,
-            correct_attempts=m.correct_attempts,
-            partially_correct_attempts=m.partially_correct_attempts,
-            incorrect_attempts=m.incorrect_attempts,
-            objective_attempt_accuracy=attempt_acc,
-            objective_item_latest_accuracy=item_latest_acc,
-            self_assessed_items_completed=m.self_assessed_items_completed,
-            self_assessed_attempts_count=m.self_assessed_attempts_count,
-            last_practiced_at=m.last_practiced_at,
-        )
+        return to_practice_performance_view(m)
 
     def _to_topic_view(self, row: TopicAnalyticsRow) -> TopicAnalyticsView:
         return TopicAnalyticsView(

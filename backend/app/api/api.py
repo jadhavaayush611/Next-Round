@@ -15,6 +15,7 @@ from app.api.endpoints import (
     practice,
     practice_analytics,
     practice_authoring,
+    preparation,
     resumes,
     reviews,
     taxonomy,
@@ -125,4 +126,11 @@ api_router.include_router(
     practice.router,
     prefix="/practice",
     tags=["practice"],
+)
+
+# Personalized Preparation Recommendations (Phase 6.6)
+api_router.include_router(
+    preparation.router,
+    prefix="/preparation",
+    tags=["preparation"],
 )
