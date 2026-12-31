@@ -1,7 +1,8 @@
+import enum
 import uuid
 from datetime import UTC, date, datetime
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.models.learning_content import (
     ContentStatus,
@@ -10,6 +11,7 @@ from app.models.learning_content import (
     StudyMaterialType,
 )
 from app.models.practice import PracticeOutcome, PracticeQuestionType
+from app.models.role_requirement import RequirementImportance
 from app.models.study_plan import (
     PlannedActivityStatus,
     PlannedActivityType,
@@ -18,6 +20,7 @@ from app.models.study_plan import (
 )
 from app.models.taxonomy import PrerequisiteType
 from app.schemas.learning_content import validate_safe_text
+from app.schemas.recommendation import GapCategory
 from app.services.study_plan_progress_service import (
     PlannedActivityProgressView,
     PracticeActivityProgressView,
@@ -671,3 +674,86 @@ class StudyPlanProgressResponse(BaseModel):
             ],
             disclaimers=list(view.disclaimers),
         )
+
+
+# ==============================================================================
+# Preparation -> Study Plan Generation & Import Schemas (Stage 4.2)
+# ==============================================================================
+
+
+class PreparationPlanMode(enum.StrEnum):
+    """Recommendation scope used to materialize or import a study plan."""
+
+    FORMAL_TARGET = "FORMAL_TARGET"
+    GENERAL = "GENERAL"
+    COMBINED = "COMBINED"
+
+
+class _StudyPlanPreparationSelectionBase(BaseModel):
+    """Shared candidate-controlled selection parameters for preparation -> study plan."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: PreparationPlanMode = PreparationPlanMode.COMBINED
+    target_id: uuid.UUID | None = None
+    discipline_id: uuid.UUID | None = None
+    subject_id: uuid.UUID | None = None
+    topic_id: uuid.UUID | None = None
+    gap_category: GapCategory | None = None
+    importance: RequirementImportance | None = None
+    selected_topic_ids: list[uuid.UUID] | None = None
+    include_study_materials: bool = True
+    include_external_resources: bool = True
+    include_practice_items: bool = True
+    items_per_group_limit: int = Field(default=3, ge=1, le=10)
+    default_week_number: int = Field(default=1, ge=1)
+
+    @model_validator(mode="after")
+    def _validate_selection(self) -> "_StudyPlanPreparationSelectionBase":
+        if self.mode == PreparationPlanMode.GENERAL and self.target_id is not None:
+            raise ValueError("target_id cannot be supplied when mode is GENERAL.")
+        if self.selected_topic_ids is not None and len(self.selected_topic_ids) == 0:
+            raise ValueError("selected_topic_ids cannot be empty when provided.")
+        return self
+
+
+class StudyPlanFromPreparationRequest(_StudyPlanPreparationSelectionBase):
+    """Request payload to create a new editable StudyPlan from preparation recommendations."""
+
+    title: str
+    description: str | None = None
+    start_date: date | None = None
+    target_date: date | None = None
+    weekly_study_minutes: int | None = Field(default=None, gt=0)
+
+    @field_validator("title")
+    @classmethod
+    def _validate_title(cls, v: str) -> str:
+        return validate_safe_text(
+            v, field_name="title", allow_newlines=False, max_utf8_bytes=255
+        )
+
+    @field_validator("description")
+    @classmethod
+    def _validate_description(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return validate_safe_text(
+            v, field_name="description", allow_newlines=True, max_utf8_bytes=4096
+        )
+
+
+class StudyPlanImportPreparationRequest(_StudyPlanPreparationSelectionBase):
+    """Request payload to idempotently import preparation recommendations into an existing StudyPlan."""
+
+
+class StudyPlanImportPreparationResponse(BaseModel):
+    """Result of importing preparation recommendations into an existing StudyPlan."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    added_topics_count: int
+    reused_topics_count: int
+    added_activities_count: int
+    skipped_duplicate_activities_count: int
+    plan: StudyPlanResponse

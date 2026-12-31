@@ -14,6 +14,9 @@ from app.schemas.study_plan import (
     PlannedActivityResponse,
     PlannedActivityUpdateRequest,
     StudyPlanCreateRequest,
+    StudyPlanFromPreparationRequest,
+    StudyPlanImportPreparationRequest,
+    StudyPlanImportPreparationResponse,
     StudyPlanListResponse,
     StudyPlanProgressResponse,
     StudyPlanResponse,
@@ -24,6 +27,7 @@ from app.schemas.study_plan import (
     StudyPlanTopicUpdateRequest,
     StudyPlanUpdateRequest,
 )
+from app.services.study_plan_preparation_service import StudyPlanPreparationService
 from app.services.study_plan_progress_service import StudyPlanProgressService
 from app.services.study_plan_service import (
     PlannedActivityNotFoundError,
@@ -54,6 +58,13 @@ def get_study_plan_progress_service(
 ) -> StudyPlanProgressService:
     """FastAPI dependency provider for StudyPlanProgressService."""
     return StudyPlanProgressService(db)
+
+
+def get_study_plan_preparation_service(
+    db: Session = Depends(get_db),
+) -> StudyPlanPreparationService:
+    """FastAPI dependency provider for StudyPlanPreparationService."""
+    return StudyPlanPreparationService(db)
 
 
 def _map_study_plan_error(err: StudyPlanError) -> HTTPException:
@@ -150,6 +161,93 @@ def list_study_plans(
         total=total,
         limit=limit,
         offset=offset,
+    )
+
+
+@router.post(
+    "/from-preparation",
+    response_model=StudyPlanResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a study plan from preparation recommendations",
+)
+def create_study_plan_from_preparation(
+    request: StudyPlanFromPreparationRequest,
+    current_user: User = Depends(get_current_user),
+    service: StudyPlanPreparationService = Depends(get_study_plan_preparation_service),
+) -> StudyPlanResponse:
+    """
+    Create an editable StudyPlan from read-only preparation recommendations.
+    This is a one-time materialization; StudyPlan does not retain a target FK.
+    """
+    try:
+        view = service.create_from_preparation(
+            current_user,
+            title=request.title,
+            description=request.description,
+            start_date=request.start_date,
+            target_date=request.target_date,
+            weekly_study_minutes=request.weekly_study_minutes,
+            mode=request.mode,
+            target_id=request.target_id,
+            discipline_id=request.discipline_id,
+            subject_id=request.subject_id,
+            topic_id=request.topic_id,
+            gap_category=request.gap_category,
+            importance=request.importance,
+            selected_topic_ids=request.selected_topic_ids,
+            include_study_materials=request.include_study_materials,
+            include_external_resources=request.include_external_resources,
+            include_practice_items=request.include_practice_items,
+            items_per_group_limit=request.items_per_group_limit,
+            default_week_number=request.default_week_number,
+        )
+    except StudyPlanError as err:
+        raise _map_study_plan_error(err) from err
+    return StudyPlanResponse.from_view(view)
+
+
+@router.post(
+    "/{plan_id}/import-preparation",
+    response_model=StudyPlanImportPreparationResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Idempotently import preparation recommendations into an existing study plan",
+)
+def import_preparation_into_study_plan(
+    plan_id: uuid.UUID,
+    request: StudyPlanImportPreparationRequest,
+    current_user: User = Depends(get_current_user),
+    service: StudyPlanPreparationService = Depends(get_study_plan_preparation_service),
+) -> StudyPlanImportPreparationResponse:
+    """
+    Idempotently merge preparation recommendations into an ACTIVE or PAUSED StudyPlan
+    without altering existing topics, activity statuses, or completion timestamps.
+    """
+    try:
+        result = service.import_from_preparation(
+            current_user,
+            plan_id,
+            mode=request.mode,
+            target_id=request.target_id,
+            discipline_id=request.discipline_id,
+            subject_id=request.subject_id,
+            topic_id=request.topic_id,
+            gap_category=request.gap_category,
+            importance=request.importance,
+            selected_topic_ids=request.selected_topic_ids,
+            include_study_materials=request.include_study_materials,
+            include_external_resources=request.include_external_resources,
+            include_practice_items=request.include_practice_items,
+            items_per_group_limit=request.items_per_group_limit,
+            default_week_number=request.default_week_number,
+        )
+    except StudyPlanError as err:
+        raise _map_study_plan_error(err) from err
+    return StudyPlanImportPreparationResponse(
+        added_topics_count=result.added_topics_count,
+        reused_topics_count=result.reused_topics_count,
+        added_activities_count=result.added_activities_count,
+        skipped_duplicate_activities_count=result.skipped_duplicate_activities_count,
+        plan=StudyPlanResponse.from_view(result.plan),
     )
 
 
