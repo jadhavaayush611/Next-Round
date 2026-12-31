@@ -1066,3 +1066,344 @@ def test_create_profile_duplicate_race_returns_409_and_unrelated_reraises(
     finally:
         db.close()
         engine.dispose()
+
+
+def test_get_and_patch_candidate_target_lifecycle_and_validation(
+    client: TestClient, db: Session
+) -> None:
+    from app.models.role_requirement import (
+        RequirementImportance,
+        RequirementSourceType,
+        RequirementType,
+        RoleRequirement,
+    )
+
+    _, headers_a = register_user(client, "target_patch_a@nextround.in", "Target User A")
+    _, headers_b = register_user(client, "target_patch_b@nextround.in", "Target User B")
+
+    create_res = client.post(
+        "/api/v1/candidate-targets",
+        headers=headers_a,
+        json={
+            "role_title": "Backend Engineer",
+            "company": "Acme Corp",
+            "job_description": "Build Python APIs",
+            "is_active": True,
+        },
+    )
+    assert create_res.status_code == status.HTTP_201_CREATED
+    t1_id = create_res.json()["id"]
+
+    # Create a second (inactive) target to test PATCH on historical target too
+    create_res2 = client.post(
+        "/api/v1/candidate-targets",
+        headers=headers_a,
+        json={
+            "role_title": "Platform Engineer",
+            "company": "Beta Inc",
+            "job_description": "Kubernetes and Go",
+            "is_active": False,
+        },
+    )
+    assert create_res2.status_code == status.HTTP_201_CREATED
+    t2_id = create_res2.json()["id"]
+
+    # Seed a RoleRequirement on t1 to verify job_description PATCH preserves it
+    req = RoleRequirement(
+        candidate_target_id=uuid.UUID(t1_id),
+        requirement_text="Python 3.11+",
+        requirement_type=RequirementType.SKILL,
+        importance=RequirementImportance.REQUIRED,
+        source_type=RequirementSourceType.JOB_DESCRIPTION,
+    )
+    db.add(req)
+    db.commit()
+    req_id = req.id
+
+    # 1. GET /{target_id}: owned succeeds; missing or unowned -> 404
+    g1 = client.get(f"/api/v1/candidate-targets/{t1_id}", headers=headers_a)
+    assert g1.status_code == status.HTTP_200_OK
+    assert g1.json()["role_title"] == "Backend Engineer"
+
+    g2 = client.get(f"/api/v1/candidate-targets/{t2_id}", headers=headers_a)
+    assert g2.status_code == status.HTTP_200_OK
+    assert g2.json()["is_active"] is False
+
+    assert (
+        client.get(
+            f"/api/v1/candidate-targets/{uuid.uuid4()}", headers=headers_a
+        ).status_code
+        == status.HTTP_404_NOT_FOUND
+    )
+    assert (
+        client.get(f"/api/v1/candidate-targets/{t1_id}", headers=headers_b).status_code
+        == status.HTTP_404_NOT_FOUND
+    )
+
+    # 2. PATCH single field preserves omitted fields & activation state
+    p_title = client.patch(
+        f"/api/v1/candidate-targets/{t1_id}",
+        headers=headers_a,
+        json={"role_title": "Senior Backend Engineer"},
+    )
+    assert p_title.status_code == status.HTTP_200_OK
+    assert p_title.json()["role_title"] == "Senior Backend Engineer"
+    assert p_title.json()["company"] == "Acme Corp"
+    assert p_title.json()["job_description"] == "Build Python APIs"
+    assert p_title.json()["is_active"] is True
+
+    # 3. PATCH combination + explicit null clears nullable fields
+    p_clear = client.patch(
+        f"/api/v1/candidate-targets/{t1_id}",
+        headers=headers_a,
+        json={"company": None, "job_description": "Updated JD text"},
+    )
+    assert p_clear.status_code == status.HTTP_200_OK
+    assert p_clear.json()["role_title"] == "Senior Backend Engineer"
+    assert p_clear.json()["company"] is None
+    assert p_clear.json()["job_description"] == "Updated JD text"
+    assert p_clear.json()["is_active"] is True
+
+    # Verify RoleRequirement preserved unchanged after job_description edit
+    preserved_req = db.get(RoleRequirement, req_id)
+    assert preserved_req is not None
+    assert preserved_req.requirement_text == "Python 3.11+"
+
+    # PATCH historical inactive target keeps is_active=False
+    p_hist = client.patch(
+        f"/api/v1/candidate-targets/{t2_id}",
+        headers=headers_a,
+        json={"job_description": None},
+    )
+    assert p_hist.status_code == status.HTTP_200_OK
+    assert p_hist.json()["job_description"] is None
+    assert p_hist.json()["is_active"] is False
+
+    # 4. Invalid inputs -> 422
+    for bad_payload in [
+        {},
+        {"role_title": None},
+        {"role_title": "   "},
+        {"is_active": False},
+        {"unknown_field": "x"},
+    ]:
+        bad_res = client.patch(
+            f"/api/v1/candidate-targets/{t1_id}",
+            headers=headers_a,
+            json=bad_payload,
+        )
+        assert bad_res.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
+    # 5. Unowned / missing PATCH -> 404
+    assert (
+        client.patch(
+            f"/api/v1/candidate-targets/{t1_id}",
+            headers=headers_b,
+            json={"role_title": "Hijacked"},
+        ).status_code
+        == status.HTTP_404_NOT_FOUND
+    )
+    assert (
+        client.patch(
+            f"/api/v1/candidate-targets/{uuid.uuid4()}",
+            headers=headers_a,
+            json={"role_title": "Missing"},
+        ).status_code
+        == status.HTTP_404_NOT_FOUND
+    )
+
+
+def test_target_locking_order_and_session_recovery(tmp_path: object) -> None:
+    from pathlib import Path
+    from unittest.mock import patch
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.db.session import Base
+
+    assert isinstance(tmp_path, Path)
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'target_lock.db'}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(bind=engine)
+    db = sessionmaker(autocommit=False, autoflush=False, bind=engine)()
+    try:
+        u1 = create_user_model(db, "lock_u1")
+        u2 = create_user_model(db, "lock_u2")
+        svc = CandidateService(db)
+
+        # Verify _lock_candidate_profile is called before deactivate_all_for_profile
+        events: list[str] = []
+        real_lock = svc._lock_candidate_profile
+        real_deact = svc.target_repo.deactivate_all_for_profile
+
+        def _spy_lock(uid: uuid.UUID) -> CandidateProfile | None:
+            events.append("lock_profile")
+            return real_lock(uid)
+
+        def _spy_deact(pid: uuid.UUID) -> int:
+            events.append("deactivate_all")
+            return real_deact(pid)
+
+        with (
+            patch.object(svc, "_lock_candidate_profile", side_effect=_spy_lock),
+            patch.object(
+                svc.target_repo, "deactivate_all_for_profile", side_effect=_spy_deact
+            ),
+        ):
+            t1 = svc.create_target(
+                u1, CandidateTargetCreate(role_title="Role 1", is_active=True)
+            )
+            t2 = svc.create_target(
+                u1, CandidateTargetCreate(role_title="Role 2", is_active=False)
+            )
+            svc.activate_target(u1, t2.id)
+
+        assert events == [
+            "lock_profile",
+            "deactivate_all",
+            "lock_profile",
+            "deactivate_all",
+        ]
+
+        # Different candidate unaffected
+        t_u2 = svc.create_target(
+            u2, CandidateTargetCreate(role_title="U2 Role", is_active=True)
+        )
+        assert svc.get_active_target(u1).id == t2.id
+        assert svc.get_active_target(u2).id == t_u2.id
+
+        # Session recovery after 409 conflict in activate_target
+        pg_err = IntegrityError(
+            'duplicate key value violates unique constraint "uq_candidate_targets_active_profile"',
+            params={},
+            orig=Exception(),
+        )
+        with patch.object(db, "commit", side_effect=pg_err):
+            with pytest.raises(HTTPException) as exc_info:
+                svc.activate_target(u1, t1.id)
+            assert exc_info.value.status_code == status.HTTP_409_CONFLICT
+
+        # Session remains usable after rollback
+        assert svc.get_active_target(u1).id == t2.id
+    finally:
+        db.close()
+        engine.dispose()
+
+
+@pytest.mark.postgres
+def test_postgres_concurrent_target_creation_and_activation(
+    postgres_url: str,
+) -> None:
+    """
+    Verifies PostgreSQL CandidateProfile FOR UPDATE locking serializes concurrent
+    target creations and activations so at most one target is active per candidate.
+    """
+    import threading
+
+    from sqlalchemy import select
+
+    from tests.postgres_harness import PostgresSchemaHarness
+
+    harness = PostgresSchemaHarness(postgres_url, schema_prefix="test_tgt_")
+    try:
+        session_factory = harness.setup(use_alembic=True)
+        with session_factory() as setup_db:
+            u1 = User(
+                email=f"pg_tgt1_{uuid.uuid4().hex[:8]}@example.com",
+                hashed_password="pwd",
+                name="PG Target 1",
+            )
+            u2 = User(
+                email=f"pg_tgt2_{uuid.uuid4().hex[:8]}@example.com",
+                hashed_password="pwd",
+                name="PG Target 2",
+            )
+            setup_db.add_all([u1, u2])
+            setup_db.flush()
+            p1 = CandidateProfile(user_id=u1.id)
+            p2 = CandidateProfile(user_id=u2.id)
+            setup_db.add_all([p1, p2])
+            setup_db.flush()
+            t_hist = CandidateTarget(
+                candidate_profile_id=p1.id, role_title="Historical", is_active=False
+            )
+            setup_db.add(t_hist)
+            setup_db.commit()
+            u1_id, u2_id, p1_id, p2_id, t_hist_id = (
+                u1.id,
+                u2.id,
+                p1.id,
+                p2.id,
+                t_hist.id,
+            )
+
+        barrier = threading.Barrier(3)
+        errors: list[Exception] = []
+        lock = threading.Lock()
+
+        def create_worker(user_id: uuid.UUID, title: str) -> None:
+            with session_factory() as session:
+                u = session.get(User, user_id)
+                assert u is not None
+                svc = CandidateService(session)
+                barrier.wait(timeout=10)
+                try:
+                    svc.create_target(
+                        u, CandidateTargetCreate(role_title=title, is_active=True)
+                    )
+                except Exception as exc:
+                    with lock:
+                        errors.append(exc)
+
+        def activate_worker(user_id: uuid.UUID, target_id: uuid.UUID) -> None:
+            with session_factory() as session:
+                u = session.get(User, user_id)
+                assert u is not None
+                svc = CandidateService(session)
+                barrier.wait(timeout=10)
+                try:
+                    svc.activate_target(u, target_id)
+                except Exception as exc:
+                    with lock:
+                        errors.append(exc)
+
+        th1 = threading.Thread(target=create_worker, args=(u1_id, "Concurrent New"))
+        th2 = threading.Thread(target=activate_worker, args=(u1_id, t_hist_id))
+        th3 = threading.Thread(target=create_worker, args=(u2_id, "Other Candidate"))
+        th1.start()
+        th2.start()
+        th3.start()
+        th1.join(timeout=15)
+        th2.join(timeout=15)
+        th3.join(timeout=15)
+
+        assert errors == []
+
+        with session_factory() as verify_db:
+            active_p1 = (
+                verify_db.execute(
+                    select(CandidateTarget).where(
+                        CandidateTarget.candidate_profile_id == p1_id,
+                        CandidateTarget.is_active.is_(True),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            active_p2 = (
+                verify_db.execute(
+                    select(CandidateTarget).where(
+                        CandidateTarget.candidate_profile_id == p2_id,
+                        CandidateTarget.is_active.is_(True),
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(active_p1) == 1
+            assert len(active_p2) == 1
+    finally:
+        harness.teardown()

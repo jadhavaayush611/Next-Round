@@ -26,6 +26,7 @@ from app.schemas.candidate_profile import (
 from app.schemas.candidate_target import (
     CandidateTargetCreate,
     CandidateTargetResponse,
+    CandidateTargetUpdate,
 )
 from app.utils.json_pointer import resolve_json_pointer
 
@@ -187,17 +188,48 @@ class CandidateService:
     # Candidate Target Operations
     # =========================================================================
 
+    def _is_postgres(self) -> bool:
+        bind = self.db.get_bind()
+        return bind is not None and bind.dialect.name == "postgresql"
+
+    def _lock_candidate_profile(self, user_id: uuid.UUID) -> CandidateProfile | None:
+        stmt = select(CandidateProfile).where(CandidateProfile.user_id == user_id)
+        if self._is_postgres():
+            stmt = stmt.with_for_update()
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def _get_owned_target(
+        self, user: User, target_id: uuid.UUID
+    ) -> tuple[CandidateProfile, CandidateTarget]:
+        profile = self.profile_repo.get_by_user_id(user.id)
+        if not profile:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Candidate target not found.",
+            )
+        target = self.target_repo.get(target_id)
+        if not target or target.candidate_profile_id != profile.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Candidate target not found.",
+            )
+        return profile, target
+
     def create_target(
         self, user: User, target_in: CandidateTargetCreate
     ) -> CandidateTargetResponse:
         """
         Create a new target for the candidate's profile.
-        If is_active is True, transactionally deactivates existing active targets
-        to preserve historical targets while enforcing at most one active target.
+        If is_active is True, locks the parent CandidateProfile and transactionally
+        deactivates existing active targets to preserve historical targets while
+        enforcing at most one active target.
         """
         profile = self.get_or_create_profile(user)
 
         if target_in.is_active:
+            locked_profile = self._lock_candidate_profile(user.id)
+            if locked_profile is not None:
+                profile = locked_profile
             self.target_repo.deactivate_all_for_profile(profile.id)
             self.db.flush()
 
@@ -241,13 +273,36 @@ class CandidateService:
             )
         return CandidateTargetResponse.model_validate(active_target)
 
+    def get_target(self, user: User, target_id: uuid.UUID) -> CandidateTargetResponse:
+        """Retrieve a specific target by ID, enforcing ownership through CandidateProfile."""
+        _, target = self._get_owned_target(user, target_id)
+        return CandidateTargetResponse.model_validate(target)
+
+    def update_target(
+        self, user: User, target_id: uuid.UUID, target_in: CandidateTargetUpdate
+    ) -> CandidateTargetResponse:
+        """
+        Partially update editable fields (role_title, company, job_description) on a
+        candidate-owned target without altering activation state or existing RoleRequirements.
+        """
+        _, target = self._get_owned_target(user, target_id)
+        update_data: dict[str, Any] = target_in.model_dump(exclude_unset=True)
+        updated = self.target_repo.update(target, update_data)
+        return CandidateTargetResponse.model_validate(updated)
+
     def activate_target(
         self, user: User, target_id: uuid.UUID
     ) -> CandidateTargetResponse:
         """
-        Activate a historical target, transactionally deactivating any previously active target.
+        Activate a historical target, locking the parent CandidateProfile and
+        transactionally deactivating any previously active target.
         """
-        profile = self.get_profile(user)
+        profile = self._lock_candidate_profile(user.id)
+        if not profile:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Candidate profile not found.",
+            )
         target = self.target_repo.get(target_id)
         if not target or target.candidate_profile_id != profile.id:
             raise HTTPException(

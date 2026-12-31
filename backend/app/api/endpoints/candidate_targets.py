@@ -14,6 +14,7 @@ from app.models.user import User
 from app.schemas.candidate_target import (
     CandidateTargetCreate,
     CandidateTargetResponse,
+    CandidateTargetUpdate,
 )
 from app.schemas.recommendation import GapCategory, TargetRecommendationsReport
 from app.schemas.role_gap_analysis import RoleGapAnalysisReport
@@ -80,6 +81,41 @@ def get_active_candidate_target(
     """Fetch the single active target for the authenticated candidate."""
     service = CandidateService(db)
     return service.get_active_target(current_user)
+
+
+@router.get(
+    "/{target_id}",
+    response_model=CandidateTargetResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Get candidate target",
+    description="Retrieves a specific candidate target by ID, enforcing ownership.",
+)
+def get_candidate_target(
+    target_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> CandidateTargetResponse:
+    """Fetch candidate target by ID."""
+    service = CandidateService(db)
+    return service.get_target(current_user, target_id)
+
+
+@router.patch(
+    "/{target_id}",
+    response_model=CandidateTargetResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Update candidate target",
+    description="Partially updates role_title, company, and job_description on a candidate target without changing activation state or existing role requirements.",
+)
+def update_candidate_target(
+    target_id: uuid.UUID,
+    target_in: CandidateTargetUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> CandidateTargetResponse:
+    """Partially update editable fields of a candidate target."""
+    service = CandidateService(db)
+    return service.update_target(current_user, target_id, target_in)
 
 
 @router.patch(
