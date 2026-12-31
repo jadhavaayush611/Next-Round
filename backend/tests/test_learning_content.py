@@ -95,7 +95,8 @@ def test_migration_017_upgrade_downgrade_and_reupgrade(tmp_path: Path) -> None:
 
     engine = create_engine(sqlite_url)
     with engine.connect() as conn:
-        conn.execute(text("""
+        conn.execute(
+            text("""
                 CREATE TABLE users (
                     id CHAR(32) PRIMARY KEY,
                     email VARCHAR(255) UNIQUE NOT NULL,
@@ -103,7 +104,8 @@ def test_migration_017_upgrade_downgrade_and_reupgrade(tmp_path: Path) -> None:
                     name VARCHAR(255) NOT NULL,
                     created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL
                 );
-                """))
+                """)
+        )
         conn.commit()
 
     with patch("app.config.settings.Settings.sqlalchemy_database_url", sqlite_url):
@@ -380,7 +382,7 @@ def test_content_validation_size_control_chars_and_topic_objective_consistency(
         client, db, email="admin_val@example.com", role="admin"
     )
 
-    # Mismatched topic & objective -> 400
+    # Mismatched topic & objective -> 422
     mismatch_resp = client.post(
         "/api/v1/learning/authoring/materials",
         headers=admin_headers,
@@ -395,7 +397,7 @@ def test_content_validation_size_control_chars_and_topic_objective_consistency(
             "difficulty": "BEGINNER",
         },
     )
-    assert mismatch_resp.status_code == status.HTTP_400_BAD_REQUEST
+    assert mismatch_resp.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
 
     # Null byte -> 422
     null_resp = client.post(
@@ -753,3 +755,225 @@ def test_postgres_learning_content_migration_and_concurrency(
         assert sorted(versions) == [2, 3]
     finally:
         harness.teardown()
+
+
+def test_learning_filters_skill_and_hierarchy_validation(
+    client: TestClient, db: Session
+) -> None:
+    _seed_all_foundations(db)
+    seed_learning_content(db)
+    _, cand_h = _create_user_with_token(
+        client, db, email="lc_hier@example.com", role="user"
+    )
+
+    cs = db.execute(
+        select(EngineeringDiscipline).where(
+            EngineeringDiscipline.identifier == "computer-science"
+        )
+    ).scalar_one()
+    mech = db.execute(
+        select(EngineeringDiscipline).where(
+            EngineeringDiscipline.identifier == "mechanical-engineering"
+        )
+    ).scalar_one()
+    ds_subj = db.execute(
+        select(Subject).where(Subject.identifier == "data-structures-algorithms")
+    ).scalar_one()
+    thermo_subj = db.execute(
+        select(Subject).where(Subject.identifier == "thermodynamics")
+    ).scalar_one()
+    t_trees = db.execute(
+        select(Topic).where(Topic.identifier == "trees-and-heaps")
+    ).scalar_one()
+    t_thermo = (
+        db.execute(select(Topic).where(Topic.subject_id == thermo_subj.id))
+        .scalars()
+        .first()
+    )
+    lo_trees = (
+        db.execute(
+            select(LearningObjective).where(LearningObjective.topic_id == t_trees.id)
+        )
+        .scalars()
+        .first()
+    )
+    lo_other = (
+        db.execute(
+            select(LearningObjective).where(LearningObjective.topic_id != t_trees.id)
+        )
+        .scalars()
+        .first()
+    )
+    assert t_thermo is not None and lo_trees is not None and lo_other is not None
+    python_skill = db.execute(
+        select(Skill).where(Skill.canonical_name == "Python")
+    ).scalar_one()
+
+    # Unknown skill_id -> 404 on both materials and external-resources
+    for endpoint in (
+        "/api/v1/learning/materials",
+        "/api/v1/learning/external-resources",
+    ):
+        r_unknown = client.get(f"{endpoint}?skill_id={uuid.uuid4()}", headers=cand_h)
+        assert r_unknown.status_code == status.HTTP_404_NOT_FOUND
+
+    # Valid skill_id continues to work
+    r_valid_skill = client.get(
+        f"/api/v1/learning/materials?skill_id={python_skill.id}", headers=cand_h
+    )
+    assert r_valid_skill.status_code == status.HTTP_200_OK
+    assert len(r_valid_skill.json()) >= 1
+
+    # Incompatible hierarchy combinations -> 422
+    incompatible_queries = [
+        f"discipline_id={cs.id}&subject_id={thermo_subj.id}",
+        f"subject_id={ds_subj.id}&topic_id={t_thermo.id}",
+        f"discipline_id={cs.id}&topic_id={t_thermo.id}",
+        f"topic_id={t_trees.id}&learning_objective_id={lo_other.id}",
+    ]
+    for qs in incompatible_queries:
+        for endpoint in (
+            "/api/v1/learning/materials",
+            "/api/v1/learning/external-resources",
+        ):
+            resp = client.get(f"{endpoint}?{qs}", headers=cand_h)
+            assert resp.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
+    # Compatible hierarchy works -> 200
+    r_ok = client.get(
+        f"/api/v1/learning/materials?discipline_id={cs.id}&subject_id={ds_subj.id}&topic_id={t_trees.id}&learning_objective_id={lo_trees.id}",
+        headers=cand_h,
+    )
+    assert r_ok.status_code == status.HTTP_200_OK
+
+    # Inactive entity -> 404
+    mech.is_active = False
+    db.commit()
+    assert (
+        client.get(
+            f"/api/v1/learning/materials?discipline_id={mech.id}", headers=cand_h
+        ).status_code
+        == status.HTTP_404_NOT_FOUND
+    )
+
+
+def test_learning_topic_catalog_independent_pagination(
+    client: TestClient, db: Session
+) -> None:
+    import hashlib
+
+    from app.models.learning_content import (
+        ContentStatus,
+        ExternalAccessType,
+        ExternalResource,
+        ExternalResourceTopic,
+        ResourceAvailabilityStatus,
+    )
+
+    _seed_all_foundations(db)
+    seed_learning_content(db)
+    admin_u, cand_h = _create_user_with_token(
+        client, db, email="lc_cat_pag@example.com", role="admin"
+    )
+    t_trees = db.execute(
+        select(Topic).where(Topic.identifier == "trees-and-heaps")
+    ).scalar_one()
+
+    # Seed extra published materials & external resources under t_trees so both >= 3
+    for idx in range(1, 4):
+        mat = StudyMaterial(
+            topic_id=t_trees.id,
+            identifier=f"cat-pag-mat-{idx}",
+            version=1,
+            status=ContentStatus.PUBLISHED,
+            material_type=StudyMaterialType.EXPLANATION,
+            title=f"Catalog Mat {idx}",
+            summary=f"Summary {idx}",
+            body_markdown="Body",
+            difficulty=LearningDifficulty.BEGINNER,
+            order_index=100 + idx,
+            content_hash=hashlib.sha256(f"cat-mat-{idx}".encode()).hexdigest(),
+            created_by=admin_u.id,
+        )
+        db.add(mat)
+
+        res = ExternalResource(
+            url=f"https://example.org/cat-res-{idx}",
+            normalized_url=f"https://example.org/cat-res-{idx}",
+            title=f"Catalog Res {idx}",
+            description="Desc",
+            provider="Example",
+            resource_type=ExternalResourceType.DOCUMENTATION,
+            difficulty=LearningDifficulty.BEGINNER,
+            access_type=ExternalAccessType.FREE,
+            status=ContentStatus.PUBLISHED,
+            availability_status=ResourceAvailabilityStatus.AVAILABLE,
+            created_by=admin_u.id,
+        )
+        db.add(res)
+        db.flush()
+        db.add(
+            ExternalResourceTopic(
+                external_resource_id=res.id,
+                topic_id=t_trees.id,
+                order_index=idx,
+            )
+        )
+    db.commit()
+
+    # Default pagination
+    r_def = client.get(f"/api/v1/learning/topics/{t_trees.id}/catalog", headers=cand_h)
+    assert r_def.status_code == status.HTTP_200_OK
+    d_def = r_def.json()
+    assert d_def["materials_limit"] == 20
+    assert d_def["materials_offset"] == 0
+    assert d_def["resources_limit"] == 20
+    assert d_def["resources_offset"] == 0
+    total_m = d_def["total_materials"]
+    total_r = d_def["total_resources"]
+    assert total_m >= 3 and total_r >= 3
+
+    # Independent pagination: 1 material (offset 1) and 2 resources (offset 0)
+    r_indep = client.get(
+        f"/api/v1/learning/topics/{t_trees.id}/catalog"
+        "?materials_limit=1&materials_offset=1&resources_limit=2&resources_offset=0",
+        headers=cand_h,
+    )
+    assert r_indep.status_code == status.HTTP_200_OK
+    d_indep = r_indep.json()
+    assert len(d_indep["materials"]) == 1
+    assert len(d_indep["external_resources"]) == 2
+    assert d_indep["materials"][0]["id"] == d_def["materials"][1]["id"]
+    assert d_indep["total_materials"] == total_m
+    assert d_indep["total_resources"] == total_r
+    assert d_indep["materials_limit"] == 1
+    assert d_indep["materials_offset"] == 1
+    assert d_indep["resources_limit"] == 2
+    assert d_indep["resources_offset"] == 0
+
+    # Empty page with nonzero totals
+    r_empty = client.get(
+        f"/api/v1/learning/topics/{t_trees.id}/catalog"
+        f"?materials_offset={total_m + 5}&resources_offset={total_r + 5}",
+        headers=cand_h,
+    )
+    assert r_empty.status_code == status.HTTP_200_OK
+    assert r_empty.json()["materials"] == []
+    assert r_empty.json()["external_resources"] == []
+    assert r_empty.json()["total_materials"] == total_m
+    assert r_empty.json()["total_resources"] == total_r
+
+    # Bounds -> 422
+    for bad_qs in (
+        "materials_limit=101",
+        "materials_offset=-1",
+        "resources_limit=101",
+        "resources_offset=-1",
+    ):
+        assert (
+            client.get(
+                f"/api/v1/learning/topics/{t_trees.id}/catalog?{bad_qs}",
+                headers=cand_h,
+            ).status_code
+            == status.HTTP_422_UNPROCESSABLE_CONTENT
+        )

@@ -403,7 +403,8 @@ def _assert_expected_analytics(db: Session, ctx: dict[str, object]) -> None:
     assert lo_bd.unassigned_objective.metrics.self_assessed_items_completed == 1
 
     # 5. M:N Discipline rollups: disc_ec sees shared subject; disc_cs sees shared + cs
-    discs = repo.get_discipline_rollups(u1.id)
+    discs, disc_total = repo.get_discipline_rollups(u1.id)
+    assert disc_total == 2
     by_did = {d.discipline_id: d for d in discs}
     assert by_did[disc_ec.id].available_practice_items_count == 1
     assert by_did[disc_ec.id].metrics.attempted_items_count == 1
@@ -439,6 +440,37 @@ def test_practice_analytics_repository_sqlite_and_query_count(tmp_path: Path) ->
             event.remove(engine, "before_cursor_execute", _count_query)
 
         assert len(executed_queries) <= 2
+
+        # Targeted single-topic rollup lookup
+        topic_shared: Topic = ctx["topic_shared"]  # type: ignore[assignment]
+        since_recent: datetime = ctx["since_recent"]  # type: ignore[assignment]
+        repo = PracticeAnalyticsRepository(db)
+
+        single_queries: list[str] = []
+
+        def _count_single(_conn, _cursor, statement, _params, _ctx, _execmany) -> None:
+            single_queries.append(statement)
+
+        event.listen(engine, "before_cursor_execute", _count_single)
+        try:
+            single_row = repo.get_topic_rollup_by_id(u1.id, topic_shared.id)
+        finally:
+            event.remove(engine, "before_cursor_execute", _count_single)
+
+        assert len(single_queries) == 1
+        assert "LIMIT" not in single_queries[0].upper()
+        assert single_row is not None
+        assert single_row.topic_id == topic_shared.id
+        assert single_row.available_practice_items_count == 1
+        assert single_row.metrics.attempted_items_count == 1
+        assert single_row.metrics.objective_attempts_total == 3
+
+        single_recent = repo.get_topic_rollup_by_id(
+            u1.id, topic_shared.id, since=since_recent
+        )
+        assert single_recent is not None
+        assert single_recent.metrics.objective_attempts_total == 2
+        assert repo.get_topic_rollup_by_id(u1.id, uuid.uuid4()) is None
     finally:
         db.close()
         engine.dispose()

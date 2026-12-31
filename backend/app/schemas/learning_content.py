@@ -140,6 +140,12 @@ class TopicLearningCatalogResponse(BaseModel):
     subject_name: str
     materials: list[StudyMaterialSummaryResponse] = Field(default_factory=list)
     external_resources: list[ExternalResourceResponse] = Field(default_factory=list)
+    total_materials: int
+    total_resources: int
+    materials_limit: int
+    materials_offset: int
+    resources_limit: int
+    resources_offset: int
 
 
 # ==============================================================================

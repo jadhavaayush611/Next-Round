@@ -50,6 +50,7 @@ from app.schemas.learning_content import (
     validate_identifier_slug,
     validate_safe_text,
 )
+from app.utils.taxonomy_validation import validate_taxonomy_filters
 from app.utils.url_validator import normalize_and_validate_url
 
 
@@ -143,6 +144,7 @@ class LearningContentService:
             subject_id=subject_id,
             topic_id=topic_id,
             learning_objective_id=learning_objective_id,
+            skill_id=skill_id,
         )
         items, total = self.material_repo.list_latest_published(
             discipline_id=discipline_id,
@@ -231,6 +233,7 @@ class LearningContentService:
             subject_id=subject_id,
             topic_id=topic_id,
             learning_objective_id=learning_objective_id,
+            skill_id=skill_id,
         )
         items, total = self.resource_repo.list_published(
             discipline_id=discipline_id,
@@ -248,20 +251,37 @@ class LearningContentService:
         )
         return [self._to_external_resource_response(r) for r in items], total
 
-    def get_topic_catalog(self, topic_id: uuid.UUID) -> TopicLearningCatalogResponse:
+    def get_topic_catalog(
+        self,
+        topic_id: uuid.UUID,
+        *,
+        materials_limit: int = 20,
+        materials_offset: int = 0,
+        resources_limit: int = 20,
+        resources_offset: int = 0,
+    ) -> TopicLearningCatalogResponse:
+        if materials_limit < 1 or materials_limit > 100:
+            raise ContentValidationError("materials_limit must be between 1 and 100.")
+        if materials_offset < 0:
+            raise ContentValidationError("materials_offset must be non-negative.")
+        if resources_limit < 1 or resources_limit > 100:
+            raise ContentValidationError("resources_limit must be between 1 and 100.")
+        if resources_offset < 0:
+            raise ContentValidationError("resources_offset must be non-negative.")
+
         topic = self.topic_repo.get_by_id(topic_id)
         if topic is None or not topic.is_active or not topic.subject.is_active:
             raise ContentNotFoundError(f"Topic '{topic_id}' not found.")
 
-        materials, _ = self.material_repo.list_latest_published(
+        materials, total_materials = self.material_repo.list_latest_published(
             topic_id=topic.id,
-            limit=100,
-            offset=0,
+            limit=materials_limit,
+            offset=materials_offset,
         )
-        resources, _ = self.resource_repo.list_published(
+        resources, total_resources = self.resource_repo.list_published(
             topic_id=topic.id,
-            limit=100,
-            offset=0,
+            limit=resources_limit,
+            offset=resources_offset,
         )
         return TopicLearningCatalogResponse(
             topic_id=topic.id,
@@ -274,6 +294,12 @@ class LearningContentService:
             external_resources=[
                 self._to_external_resource_response(r) for r in resources
             ],
+            total_materials=total_materials,
+            total_resources=total_resources,
+            materials_limit=materials_limit,
+            materials_offset=materials_offset,
+            resources_limit=resources_limit,
+            resources_offset=resources_offset,
         )
 
     # ==========================================================================
@@ -769,31 +795,19 @@ class LearningContentService:
         subject_id: uuid.UUID | None,
         topic_id: uuid.UUID | None,
         learning_objective_id: uuid.UUID | None,
+        skill_id: uuid.UUID | None = None,
     ) -> None:
-        if discipline_id is not None:
-            disc = self.discipline_repo.get_by_id(discipline_id)
-            if disc is None or not disc.is_active:
-                raise ContentNotFoundError(
-                    f"Engineering discipline '{discipline_id}' not found."
-                )
-        if subject_id is not None:
-            subj = self.subject_repo.get_by_id(subject_id)
-            if subj is None or not subj.is_active:
-                raise ContentNotFoundError(f"Subject '{subject_id}' not found.")
-        if topic_id is not None:
-            topic = self.topic_repo.get_by_id(topic_id)
-            if topic is None or not topic.is_active or not topic.subject.is_active:
-                raise ContentNotFoundError(f"Topic '{topic_id}' not found.")
-        if learning_objective_id is not None:
-            lo = self.db.execute(
-                select(LearningObjective).where(
-                    LearningObjective.id == learning_objective_id
-                )
-            ).scalar_one_or_none()
-            if lo is None or not lo.is_active:
-                raise ContentNotFoundError(
-                    f"Learning objective '{learning_objective_id}' not found."
-                )
+        validate_taxonomy_filters(
+            self.db,
+            discipline_id=discipline_id,
+            subject_id=subject_id,
+            topic_id=topic_id,
+            learning_objective_id=learning_objective_id,
+            skill_id=skill_id,
+            include_inactive=False,
+            not_found_exc=ContentNotFoundError,
+            validation_exc=ContentValidationError,
+        )
 
     def _validate_topic_and_objective(
         self, topic_id: uuid.UUID, learning_objective_id: uuid.UUID | None

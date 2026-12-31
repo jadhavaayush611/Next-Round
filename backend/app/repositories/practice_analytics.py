@@ -610,21 +610,21 @@ class PracticeAnalyticsRepository:
         by_tid = {row.m_topic_id: _row_to_metrics(row) for row in rows}
         return {tid: by_tid.get(tid, _empty_metrics()) for tid in unique_topic_ids}
 
-    def get_topic_rollups(
+    def _build_topic_rollup_stmt(
         self,
         user_id: uuid.UUID,
         *,
         discipline_id: uuid.UUID | None = None,
         subject_id: uuid.UUID | None = None,
+        topic_id: uuid.UUID | None = None,
         only_attempted: bool = False,
         since: datetime | None = None,
-        limit: int = 20,
-        offset: int = 0,
-    ) -> tuple[list[TopicAnalyticsRow], int]:
+    ) -> Any:
         cte = self._ranked_attempts_cte(
             user_id,
             discipline_id=discipline_id,
             subject_id=subject_id,
+            topic_id=topic_id,
             since=since,
         )
         metrics_by_topic = (
@@ -636,7 +636,10 @@ class PracticeAnalyticsRepository:
             .subquery("topic_metrics")
         )
 
-        cat_subq = self._latest_published_items_subq().subquery("pub_items")
+        cat_stmt = self._latest_published_items_subq()
+        if topic_id is not None:
+            cat_stmt = cat_stmt.where(PracticeItem.topic_id == topic_id)
+        cat_subq = cat_stmt.subquery("pub_items")
         cat_by_topic = (
             select(
                 cat_subq.c.topic_id.label("c_topic_id"),
@@ -701,6 +704,62 @@ class PracticeAnalyticsRepository:
             base_stmt = base_stmt.where(Topic.subject_id.in_(disc_subj_subq))
         if subject_id is not None:
             base_stmt = base_stmt.where(Topic.subject_id == subject_id)
+        if topic_id is not None:
+            base_stmt = base_stmt.where(Topic.id == topic_id)
+
+        return base_stmt
+
+    @staticmethod
+    def _row_to_topic_analytics(row: Any) -> TopicAnalyticsRow:
+        return TopicAnalyticsRow(
+            topic_id=row.topic_id,
+            topic_identifier=row.topic_identifier,
+            topic_name=row.topic_name,
+            topic_is_active=bool(row.topic_is_active),
+            subject_id=row.subject_id,
+            subject_identifier=row.subject_identifier,
+            subject_name=row.subject_name,
+            order_index=int(row.order_index),
+            available_practice_items_count=int(row.available_practice_items_count or 0),
+            metrics=_row_to_metrics(row),
+        )
+
+    def get_topic_rollup_by_id(
+        self,
+        user_id: uuid.UUID,
+        topic_id: uuid.UUID,
+        *,
+        since: datetime | None = None,
+    ) -> TopicAnalyticsRow | None:
+        """Fetch a single topic's analytics rollup scoped directly to topic_id."""
+        stmt = self._build_topic_rollup_stmt(
+            user_id,
+            topic_id=topic_id,
+            since=since,
+        )
+        row = self.db.execute(stmt).first()
+        if row is None:
+            return None
+        return self._row_to_topic_analytics(row)
+
+    def get_topic_rollups(
+        self,
+        user_id: uuid.UUID,
+        *,
+        discipline_id: uuid.UUID | None = None,
+        subject_id: uuid.UUID | None = None,
+        only_attempted: bool = False,
+        since: datetime | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[TopicAnalyticsRow], int]:
+        base_stmt = self._build_topic_rollup_stmt(
+            user_id,
+            discipline_id=discipline_id,
+            subject_id=subject_id,
+            only_attempted=only_attempted,
+            since=since,
+        )
 
         total = (
             self.db.execute(
@@ -719,23 +778,7 @@ class PracticeAnalyticsRepository:
             .offset(offset)
         ).all()
 
-        result = [
-            TopicAnalyticsRow(
-                topic_id=row.topic_id,
-                topic_identifier=row.topic_identifier,
-                topic_name=row.topic_name,
-                topic_is_active=bool(row.topic_is_active),
-                subject_id=row.subject_id,
-                subject_identifier=row.subject_identifier,
-                subject_name=row.subject_name,
-                order_index=int(row.order_index),
-                available_practice_items_count=int(
-                    row.available_practice_items_count or 0
-                ),
-                metrics=_row_to_metrics(row),
-            )
-            for row in rows
-        ]
+        result = [self._row_to_topic_analytics(row) for row in rows]
         return result, int(total)
 
     # ==========================================================================
@@ -860,7 +903,9 @@ class PracticeAnalyticsRepository:
         user_id: uuid.UUID,
         *,
         since: datetime | None = None,
-    ) -> list[DisciplineAnalyticsRow]:
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[DisciplineAnalyticsRow], int]:
         """
         Compute discipline-scoped analytics.
         Note: Because DisciplineSubject is many-to-many, each discipline's metrics
@@ -930,7 +975,7 @@ class PracticeAnalyticsRepository:
             .subquery("disc_catalog")
         )
 
-        rows = self.db.execute(
+        base_stmt = (
             select(
                 EngineeringDiscipline.id.label("discipline_id"),
                 EngineeringDiscipline.identifier,
@@ -966,10 +1011,25 @@ class PracticeAnalyticsRepository:
                     ),
                 )
             )
-            .order_by(EngineeringDiscipline.identifier.asc())
+        )
+
+        total = (
+            self.db.execute(
+                select(func.count()).select_from(base_stmt.subquery())
+            ).scalar_one()
+            or 0
+        )
+
+        rows = self.db.execute(
+            base_stmt.order_by(
+                EngineeringDiscipline.identifier.asc(),
+                EngineeringDiscipline.id.asc(),
+            )
+            .limit(limit)
+            .offset(offset)
         ).all()
 
-        return [
+        result = [
             DisciplineAnalyticsRow(
                 discipline_id=row.discipline_id,
                 identifier=row.identifier,
@@ -982,6 +1042,7 @@ class PracticeAnalyticsRepository:
             )
             for row in rows
         ]
+        return result, int(total)
 
     def get_subject_rollups(
         self,
@@ -989,7 +1050,9 @@ class PracticeAnalyticsRepository:
         *,
         discipline_id: uuid.UUID | None = None,
         since: datetime | None = None,
-    ) -> list[SubjectAnalyticsRow]:
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[SubjectAnalyticsRow], int]:
         cte = self._ranked_attempts_cte(
             user_id, discipline_id=discipline_id, since=since
         )
@@ -1052,8 +1115,19 @@ class PracticeAnalyticsRepository:
             )
             stmt = stmt.where(Subject.id.in_(disc_subj_subq))
 
-        rows = self.db.execute(stmt.order_by(Subject.identifier.asc())).all()
-        return [
+        total = (
+            self.db.execute(
+                select(func.count()).select_from(stmt.subquery())
+            ).scalar_one()
+            or 0
+        )
+
+        rows = self.db.execute(
+            stmt.order_by(Subject.identifier.asc(), Subject.id.asc())
+            .limit(limit)
+            .offset(offset)
+        ).all()
+        result = [
             SubjectAnalyticsRow(
                 subject_id=row.subject_id,
                 identifier=row.identifier,
@@ -1066,3 +1140,4 @@ class PracticeAnalyticsRepository:
             )
             for row in rows
         ]
+        return result, int(total)

@@ -480,3 +480,187 @@ def test_analytics_openapi_schema_and_no_private_fields(
     ):
         assert "user_id" not in schemas[name]["properties"]
         assert "evaluator_config" not in schemas[name]["properties"]
+
+
+def test_analytics_api_topic_detail_beyond_100_topics(
+    analytics_api_env: tuple[TestClient, Session],
+) -> None:
+    client, db = analytics_api_env
+    u1, h1 = _create_user_headers(client, db, prefix="an_bulk_u1")
+    u_other, h_other = _create_user_headers(client, db, prefix="an_bulk_u2")
+    ctx = _seed_api_analytics(db, u1, u_other)
+    subj_cs: Subject = ctx["subj_cs"]  # type: ignore[assignment]
+    now = datetime.now(UTC)
+
+    topics: list[Topic] = []
+    for idx in range(1, 106):
+        t = Topic(
+            subject_id=subj_cs.id,
+            identifier=f"api-bulk-topic-{idx:03d}",
+            name=f"API Bulk Topic {idx:03d}",
+            description=f"API Bulk Topic {idx:03d}",
+            order_index=idx,
+            is_active=True,
+        )
+        db.add(t)
+        topics.append(t)
+    db.flush()
+
+    topic_105 = topics[104]
+    item = PracticeItem(
+        topic_id=topic_105.id,
+        identifier="api-bulk-105-item",
+        version=1,
+        status=ContentStatus.PUBLISHED,
+        question_type=PracticeQuestionType.MCQ,
+        title="API Topic 105 Item",
+        prompt_markdown="Pick A",
+        difficulty=LearningDifficulty.BEGINNER,
+        content_hash=_sha256("api-bulk-105"),
+    )
+    db.add(item)
+    db.flush()
+
+    sess = PracticeSession(
+        user_id=u1.id,
+        status=PracticeSessionStatus.COMPLETED,
+        started_at=now,
+        completed_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(sess)
+    db.flush()
+    db.add(
+        PracticeSessionItem(session_id=sess.id, practice_item_id=item.id, order_index=0)
+    )
+    db.flush()
+    att = PracticeAttempt(
+        session_id=sess.id,
+        user_id=u1.id,
+        practice_item_id=item.id,
+        attempt_number=1,
+        status=PracticeAttemptStatus.EVALUATED,
+        submitted_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(att)
+    db.flush()
+    db.add(
+        PracticeEvaluation(
+            attempt_id=att.id,
+            outcome=PracticeOutcome.CORRECT,
+            is_objectively_evaluable=True,
+            counts_toward_practice_accuracy=True,
+            evaluator_version="v1",
+            feedback_summary="CORRECT",
+            evaluated_at=now,
+        )
+    )
+    db.commit()
+
+    resp = client.get(
+        f"/api/v1/practice/analytics/topics/{topic_105.id}",
+        headers=h1,
+    )
+    assert resp.status_code == status.HTTP_200_OK, resp.text
+    data = resp.json()
+    assert data["topic"]["topic_id"] == str(topic_105.id)
+    assert data["topic"]["available_practice_items_count"] == 1
+    assert data["topic"]["practice"]["attempted_items_count"] == 1
+    assert data["topic"]["practice"]["objective_attempt_accuracy"] == 1.0
+
+    # Candidate isolation on the 105th topic
+    other_resp = client.get(
+        f"/api/v1/practice/analytics/topics/{topic_105.id}",
+        headers=h_other,
+    )
+    assert other_resp.status_code == status.HTTP_200_OK
+    assert other_resp.json()["topic"]["practice"]["attempted_items_count"] == 0
+    assert other_resp.json()["topic"]["practice"]["objective_attempt_accuracy"] is None
+
+
+def test_analytics_api_disciplines_and_subjects_pagination(
+    analytics_api_env: tuple[TestClient, Session],
+) -> None:
+    client, db = analytics_api_env
+    u1, h1 = _create_user_headers(client, db, prefix="an_pag_u1")
+    u_self, _ = _create_user_headers(client, db, prefix="an_pag_u2")
+    _, h_empty = _create_user_headers(client, db, prefix="an_pag_u3")
+    ctx = _seed_api_analytics(db, u1, u_self)
+    disc_cs: EngineeringDiscipline = ctx["disc_cs"]  # type: ignore[assignment]
+    since_recent: str = ctx["since_recent"]  # type: ignore[assignment]
+
+    for path in (
+        "/api/v1/practice/analytics/disciplines",
+        "/api/v1/practice/analytics/subjects",
+    ):
+        # Default pagination & envelope fields + X-Total-Count
+        r_def = client.get(path, headers=h1)
+        assert r_def.status_code == status.HTTP_200_OK
+        body = r_def.json()
+        total = body["total"]
+        assert total == 2
+        assert body["limit"] == 20
+        assert body["offset"] == 0
+        assert r_def.headers["X-Total-Count"] == "2"
+        assert len(body["items"]) == 2
+        assert len(body["disclaimers"]) >= 3
+
+        # limit=1 pagination across pages -> stable ordering
+        p1 = client.get(f"{path}?limit=1&offset=0", headers=h1)
+        p2 = client.get(f"{path}?limit=1&offset=1", headers=h1)
+        assert p1.status_code == status.HTTP_200_OK
+        assert p2.status_code == status.HTTP_200_OK
+        assert p1.headers["X-Total-Count"] == "2"
+        assert p2.headers["X-Total-Count"] == "2"
+        assert p1.json()["total"] == 2 and p1.json()["limit"] == 1
+        assert p2.json()["total"] == 2 and p2.json()["offset"] == 1
+        assert p1.json()["items"] + p2.json()["items"] == body["items"]
+
+        # limit=100
+        r_100 = client.get(f"{path}?limit=100&offset=0", headers=h1)
+        assert r_100.status_code == status.HTTP_200_OK
+        assert len(r_100.json()["items"]) == 2
+
+        # Empty page with nonzero total
+        r_empty = client.get(f"{path}?limit=20&offset=10", headers=h1)
+        assert r_empty.status_code == status.HTTP_200_OK
+        assert r_empty.json()["items"] == []
+        assert r_empty.json()["total"] == 2
+        assert r_empty.headers["X-Total-Count"] == "2"
+
+        # Bounds -> 422
+        assert (
+            client.get(f"{path}?limit=101", headers=h1).status_code
+            == status.HTTP_422_UNPROCESSABLE_CONTENT
+        )
+        assert (
+            client.get(f"{path}?offset=-1", headers=h1).status_code
+            == status.HTTP_422_UNPROCESSABLE_CONTENT
+        )
+
+    # Filter & since & candidate isolation
+    r_subj_flt = client.get(
+        "/api/v1/practice/analytics/subjects",
+        params={
+            "discipline_id": str(disc_cs.id),
+            "since": since_recent,
+            "limit": 1,
+            "offset": 0,
+        },
+        headers=h1,
+    )
+    assert r_subj_flt.status_code == status.HTTP_200_OK
+    assert r_subj_flt.json()["total"] == 1
+    assert r_subj_flt.headers["X-Total-Count"] == "1"
+    assert r_subj_flt.json()["since"] is not None
+
+    r_other = client.get(
+        "/api/v1/practice/analytics/disciplines?limit=10&offset=0", headers=h_empty
+    )
+    assert r_other.status_code == status.HTTP_200_OK
+    # h_empty has no activity on inactive disc_old, so only active disc_cs is visible
+    assert r_other.json()["total"] == 1
+    assert r_other.json()["items"][0]["practice"]["attempted_items_count"] == 0

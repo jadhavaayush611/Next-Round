@@ -2,6 +2,8 @@ import uuid
 from pathlib import Path
 
 from fastapi import HTTPException, UploadFile, status
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config.settings import settings
@@ -17,6 +19,7 @@ from app.services.storage import (
 
 PDF_SIGNATURE = b"%PDF-"
 DOCX_SIGNATURE = b"PK"
+MAX_RESUME_VERSION_ATTEMPTS = 3
 
 
 class ResumeService:
@@ -28,6 +31,35 @@ class ResumeService:
         self.db = db
         self.resume_repo = ResumeRepository(db)
         self.storage_service = storage_service or LocalStorageService()
+
+    def _is_postgres(self) -> bool:
+        bind = self.db.get_bind()
+        return bind is not None and bind.dialect.name == "postgresql"
+
+    @staticmethod
+    def _is_version_uniqueness_conflict(exc: IntegrityError) -> bool:
+        """
+        Determine if an IntegrityError corresponds specifically to the
+        uq_resumes_user_version (user_id, version) uniqueness constraint.
+        """
+        orig = getattr(exc, "orig", None)
+        diag = getattr(orig, "diag", None)
+        constraint_name = (getattr(diag, "constraint_name", None) or "").lower()
+        err_msg = f"{orig or ''} {exc}".lower()
+
+        if constraint_name == "uq_resumes_user_version":
+            return True
+        if "uq_resumes_user_version" in err_msg:
+            return True
+        if (
+            "unique constraint failed" in err_msg
+            and "resumes.user_id" in err_msg
+            and "resumes.version" in err_msg
+        ):
+            return True
+        if "duplicate key" in err_msg and "key (user_id, version)=" in err_msg:
+            return True
+        return False
 
     def validate_file_metadata(self, file: UploadFile) -> tuple[str, str, str]:
         """
@@ -117,15 +149,11 @@ class ResumeService:
         # 2. Magic signature check
         self.validate_file_signature(file, ext)
 
-        # 3. Determine next version and resume UUID
-        latest_version = self.resume_repo.get_latest_version(user.id)
-        next_version = latest_version + 1
+        # 3. Generate unique resume UUID and safe storage key before DB transaction
         resume_id = uuid.uuid4()
-
-        # 4. Generate safe storage key
         storage_key = f"users/{user.id}/resumes/{resume_id}{ext}"
 
-        # 5. Persist file via storage service using chunked writes
+        # 4. Persist file via storage service using chunked writes (outside DB lock)
         try:
             file_size = self.storage_service.save_file(
                 storage_key=storage_key,
@@ -148,21 +176,52 @@ class ResumeService:
                 detail="Failed to persist uploaded file.",
             ) from exc
 
-        # 6. Create database record
-        resume = Resume(
-            id=resume_id,
-            user_id=user.id,
-            original_filename=original_filename,
-            storage_key=storage_key,
-            mime_type=mime_type,
-            file_size=file_size,
-            version=next_version,
-            status=ResumeStatus.UPLOADED,
-        )
+        # 5. Allocate version and create database record in a short transaction
+        is_pg = self._is_postgres()
+        max_attempts = 1 if is_pg else MAX_RESUME_VERSION_ATTEMPTS
 
-        try:
-            return self.resume_repo.create_resume(resume)
-        except Exception as exc:
-            self.db.rollback()
-            self.storage_service.delete_file(storage_key)
-            raise exc
+        for attempt in range(max_attempts):
+            try:
+                if is_pg:
+                    self.db.execute(
+                        text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+                        {"lock_key": f"resume_upload:{user.id}"},
+                    )
+                latest_version = self.resume_repo.get_latest_version(user.id)
+                resume = Resume(
+                    id=resume_id,
+                    user_id=user.id,
+                    original_filename=original_filename,
+                    storage_key=storage_key,
+                    mime_type=mime_type,
+                    file_size=file_size,
+                    version=latest_version + 1,
+                    status=ResumeStatus.UPLOADED,
+                )
+                return self.resume_repo.create_resume(resume)
+            except IntegrityError as exc:
+                self.db.rollback()
+                if (
+                    not is_pg
+                    and self._is_version_uniqueness_conflict(exc)
+                    and attempt < max_attempts - 1
+                ):
+                    continue
+                self.storage_service.delete_file(storage_key)
+                if self._is_version_uniqueness_conflict(exc):
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="Concurrent resume upload conflict. Please retry.",
+                    ) from exc
+                raise
+            except Exception:
+                self.db.rollback()
+                self.storage_service.delete_file(storage_key)
+                raise
+
+        # Unreachable, but keeps static type-checking exhaustive
+        self.storage_service.delete_file(storage_key)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Concurrent resume upload conflict. Please retry.",
+        )

@@ -286,18 +286,11 @@ class PracticeAnalyticsService:
         norm_since = self._normalize_since(since)
         self._validate_filters(discipline_id=None, subject_id=None, topic_id=topic_id)
 
-        # Fetch the single topic rollup via subject filter + matching topic_id
-        topic_obj = self.db.get(Topic, topic_id)
-        assert topic_obj is not None
-        topic_rows, _ = self.repo.get_topic_rollups(
+        matched_topic = self.repo.get_topic_rollup_by_id(
             user_id,
-            subject_id=topic_obj.subject_id,
-            only_attempted=False,
+            topic_id,
             since=norm_since,
-            limit=100,
-            offset=0,
         )
-        matched_topic = next((r for r in topic_rows if r.topic_id == topic_id), None)
         if matched_topic is None:
             raise PracticeAnalyticsNotFoundError(
                 f"Active topic '{topic_id}' was not found."
@@ -317,9 +310,18 @@ class PracticeAnalyticsService:
         user_id: uuid.UUID,
         *,
         since: datetime | None = None,
-    ) -> list[DisciplineAnalyticsView]:
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[DisciplineAnalyticsView], int]:
+        if limit < 1 or limit > 100:
+            raise PracticeAnalyticsValidationError("limit must be between 1 and 100.")
+        if offset < 0:
+            raise PracticeAnalyticsValidationError("offset must be non-negative.")
+
         norm_since = self._normalize_since(since)
-        rows = self.repo.get_discipline_rollups(user_id, since=norm_since)
+        rows, total = self.repo.get_discipline_rollups(
+            user_id, since=norm_since, limit=limit, offset=offset
+        )
         prefs = self._get_candidate_discipline_prefs(user_id)
 
         result: list[DisciplineAnalyticsView] = []
@@ -339,7 +341,7 @@ class PracticeAnalyticsService:
                     practice=self._to_performance_view(row.metrics),
                 )
             )
-        return result
+        return result, total
 
     def list_subjects(
         self,
@@ -347,15 +349,26 @@ class PracticeAnalyticsService:
         *,
         discipline_id: uuid.UUID | None = None,
         since: datetime | None = None,
-    ) -> list[SubjectAnalyticsView]:
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[SubjectAnalyticsView], int]:
+        if limit < 1 or limit > 100:
+            raise PracticeAnalyticsValidationError("limit must be between 1 and 100.")
+        if offset < 0:
+            raise PracticeAnalyticsValidationError("offset must be non-negative.")
+
         norm_since = self._normalize_since(since)
         self._validate_filters(
             discipline_id=discipline_id, subject_id=None, topic_id=None
         )
-        rows = self.repo.get_subject_rollups(
-            user_id, discipline_id=discipline_id, since=norm_since
+        rows, total = self.repo.get_subject_rollups(
+            user_id,
+            discipline_id=discipline_id,
+            since=norm_since,
+            limit=limit,
+            offset=offset,
         )
-        return [
+        result = [
             SubjectAnalyticsView(
                 subject_id=row.subject_id,
                 identifier=row.identifier,
@@ -368,6 +381,7 @@ class PracticeAnalyticsService:
             )
             for row in rows
         ]
+        return result, total
 
     # ==========================================================================
     # Internal Helpers

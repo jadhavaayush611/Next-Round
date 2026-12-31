@@ -28,6 +28,7 @@ from app.schemas.taxonomy import (
     TopicPrerequisiteResponse,
     TopicSummaryResponse,
 )
+from app.utils.taxonomy_validation import validate_taxonomy_filters
 
 
 class TaxonomyError(Exception):
@@ -38,8 +39,16 @@ class TaxonomyNotFoundError(TaxonomyError):
     """Raised when a requested taxonomy entity is missing or inactive."""
 
 
+class TaxonomyValidationError(TaxonomyError):
+    """Raised when taxonomy filter parameters are hierarchically incompatible."""
+
+
 class PrerequisiteValidationError(TaxonomyError):
     """Raised when a prerequisite relationship violates domain invariants."""
+
+
+class PrerequisiteConflictError(TaxonomyError):
+    """Raised when a prerequisite relationship already exists (409)."""
 
 
 class PrerequisiteCycleError(PrerequisiteValidationError):
@@ -58,18 +67,37 @@ class TaxonomyService:
         self.subject_repo = SubjectRepository(db)
         self.topic_repo = TopicRepository(db)
 
+    @staticmethod
+    def _validate_pagination(limit: int, offset: int) -> None:
+        if limit < 1 or limit > 100:
+            raise TaxonomyValidationError("limit must be between 1 and 100.")
+        if offset < 0:
+            raise TaxonomyValidationError("offset must be non-negative.")
+
     def list_disciplines(
-        self, *, include_inactive: bool = False
-    ) -> list[DisciplineResponse]:
-        disciplines = self.discipline_repo.list_all(include_inactive=include_inactive)
-        return [DisciplineResponse.model_validate(d) for d in disciplines]
+        self,
+        *,
+        include_inactive: bool = False,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[DisciplineResponse], int]:
+        self._validate_pagination(limit, offset)
+        disciplines, total = self.discipline_repo.list_paginated(
+            include_inactive=include_inactive,
+            limit=limit,
+            offset=offset,
+        )
+        return [DisciplineResponse.model_validate(d) for d in disciplines], total
 
     def list_subjects(
         self,
         *,
         discipline_id: uuid.UUID | None = None,
         include_inactive: bool = False,
-    ) -> list[SubjectResponse]:
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[SubjectResponse], int]:
+        self._validate_pagination(limit, offset)
         if discipline_id is not None:
             discipline = self.discipline_repo.get_by_id(discipline_id)
             if discipline is None or (
@@ -79,14 +107,16 @@ class TaxonomyService:
                     f"Engineering discipline '{discipline_id}' not found."
                 )
 
-        subjects = self.subject_repo.list_all(
+        subjects, total = self.subject_repo.list_paginated(
             discipline_id=discipline_id,
             include_inactive=include_inactive,
+            limit=limit,
+            offset=offset,
         )
         return [
             self._to_subject_response(subject, include_inactive=include_inactive)
             for subject in subjects
-        ]
+        ], total
 
     def list_topics(
         self,
@@ -95,32 +125,29 @@ class TaxonomyService:
         subject_id: uuid.UUID | None = None,
         skill_id: uuid.UUID | None = None,
         include_inactive: bool = False,
-    ) -> list[TopicSummaryResponse]:
-        if discipline_id is not None:
-            discipline = self.discipline_repo.get_by_id(discipline_id)
-            if discipline is None or (
-                not include_inactive and not discipline.is_active
-            ):
-                raise TaxonomyNotFoundError(
-                    f"Engineering discipline '{discipline_id}' not found."
-                )
-
-        if subject_id is not None:
-            subject = self.subject_repo.get_by_id(subject_id)
-            if subject is None or (not include_inactive and not subject.is_active):
-                raise TaxonomyNotFoundError(f"Subject '{subject_id}' not found.")
-
-        topics = self.topic_repo.list_all(
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[TopicSummaryResponse], int]:
+        self._validate_pagination(limit, offset)
+        validate_taxonomy_filters(
+            self.db,
             discipline_id=discipline_id,
             subject_id=subject_id,
             skill_id=skill_id,
             include_inactive=include_inactive,
+            not_found_exc=TaxonomyNotFoundError,
+            validation_exc=TaxonomyValidationError,
         )
-        return [
-            self._to_topic_summary(topic)
-            for topic in topics
-            if include_inactive or topic.subject.is_active
-        ]
+
+        topics, total = self.topic_repo.list_paginated(
+            discipline_id=discipline_id,
+            subject_id=subject_id,
+            skill_id=skill_id,
+            include_inactive=include_inactive,
+            limit=limit,
+            offset=offset,
+        )
+        return [self._to_topic_summary(topic) for topic in topics], total
 
     def get_topic_detail(
         self, topic_id: uuid.UUID, *, include_inactive: bool = False
@@ -236,7 +263,7 @@ class TaxonomyService:
             topic_id, prerequisite_topic_id
         )
         if existing is not None:
-            raise PrerequisiteValidationError(
+            raise PrerequisiteConflictError(
                 f"Prerequisite relationship from '{topic.identifier}' to '{prereq_topic.identifier}' already exists."
             )
 
@@ -260,9 +287,15 @@ class TaxonomyService:
         except IntegrityError as exc:
             if commit:
                 self.db.rollback()
-            raise PrerequisiteValidationError(
-                "Prerequisite relationship violates uniqueness or integrity constraints."
-            ) from exc
+            if self._is_prerequisite_uniqueness_conflict(exc):
+                raise PrerequisiteConflictError(
+                    f"Prerequisite relationship from '{topic.identifier}' to '{prereq_topic.identifier}' already exists."
+                ) from exc
+            if self._is_prerequisite_check_violation(exc):
+                raise PrerequisiteValidationError(
+                    "A topic cannot be a prerequisite of itself."
+                ) from exc
+            raise
         return link
 
     def remove_topic_prerequisite(
@@ -288,6 +321,38 @@ class TaxonomyService:
     def _is_postgres(self) -> bool:
         bind = self.db.get_bind()
         return bind is not None and bind.dialect.name == "postgresql"
+
+    @staticmethod
+    def _is_prerequisite_uniqueness_conflict(exc: IntegrityError) -> bool:
+        orig = getattr(exc, "orig", None)
+        diag = getattr(orig, "diag", None)
+        constraint_name = (getattr(diag, "constraint_name", None) or "").lower()
+        err_msg = f"{orig or ''} {exc}".lower()
+        if constraint_name in {
+            "topic_prerequisites_pkey",
+            "uq_topic_prerequisites_pair",
+        }:
+            return True
+        if (
+            "unique constraint failed" in err_msg
+            and "topic_prerequisites.topic_id" in err_msg
+            and "topic_prerequisites.prerequisite_topic_id" in err_msg
+        ):
+            return True
+        if "duplicate key" in err_msg and "topic_prerequisites" in err_msg:
+            return True
+        return False
+
+    @staticmethod
+    def _is_prerequisite_check_violation(exc: IntegrityError) -> bool:
+        orig = getattr(exc, "orig", None)
+        diag = getattr(orig, "diag", None)
+        constraint_name = (getattr(diag, "constraint_name", None) or "").lower()
+        err_msg = f"{orig or ''} {exc}".lower()
+        return (
+            constraint_name == "ck_topic_prerequisites_no_self_reference"
+            or "ck_topic_prerequisites_no_self_reference" in err_msg
+        )
 
     def _get_validated_topic(
         self, topic_id: uuid.UUID, *, include_inactive: bool

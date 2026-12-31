@@ -369,7 +369,8 @@ def test_analytics_service_overview_topics_disciplines_and_edge_cases(
         assert ov_empty.practice.objective_item_latest_accuracy is None
 
         # 3. Inactive discipline reports 0 available items while preserving historical activity
-        discs = svc.list_disciplines(u1.id)
+        discs, disc_total = svc.list_disciplines(u1.id)
+        assert disc_total == 2
         by_did = {d.discipline_id: d for d in discs}
         assert by_did[disc_active.id].is_selected is True
         assert by_did[disc_active.id].is_primary is True
@@ -383,7 +384,7 @@ def test_analytics_service_overview_topics_disciplines_and_edge_cases(
         assert by_did[disc_inactive.id].practice.objective_item_latest_accuracy == 1.0
 
         # Absent CandidateDiscipline preferences work cleanly
-        discs_self = svc.list_disciplines(u_self.id)
+        discs_self, _ = svc.list_disciplines(u_self.id)
         assert all(not d.is_selected and not d.is_primary for d in discs_self)
 
         # 4. Topic detail & learning objective breakdown
@@ -397,7 +398,8 @@ def test_analytics_service_overview_topics_disciplines_and_edge_cases(
         assert detail.unassigned_objective.available_practice_items_count == 1
 
         # 5. Subject rollups
-        subjs = svc.list_subjects(u1.id, discipline_id=disc_active.id)
+        subjs, subj_total = svc.list_subjects(u1.id, discipline_id=disc_active.id)
+        assert subj_total == 1
         assert len(subjs) == 1
         assert subjs[0].practice.objective_attempts_total == 2
     finally:
@@ -436,7 +438,7 @@ def test_analytics_service_validation_and_query_count(tmp_path: Path) -> None:
         with pytest.raises(PracticeAnalyticsValidationError):
             svc.list_topics(u1.id, offset=-1)
 
-        # Bounded query count on list_disciplines (2 queries: rollup + optional prefs)
+        # Bounded query count on list_disciplines (3 queries: count + rollup + optional prefs)
         queries: list[str] = []
 
         def _count(_conn, _cursor, stmt, _p, _c, _e) -> None:
@@ -448,7 +450,160 @@ def test_analytics_service_validation_and_query_count(tmp_path: Path) -> None:
         finally:
             event.remove(engine, "before_cursor_execute", _count)
 
-        assert len(queries) <= 2
+        assert len(queries) <= 3
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_topic_detail_resolves_beyond_100_topics_under_one_subject(
+    tmp_path: Path,
+) -> None:
+    db, engine = _sqlite_session(tmp_path)
+    try:
+        ctx = _seed_service_data(db)
+        u1: User = ctx["u1"]  # type: ignore[assignment]
+        u_empty: User = ctx["u_empty"]  # type: ignore[assignment]
+        subj_active: Subject = ctx["subj_active"]  # type: ignore[assignment]
+        now = datetime.now(UTC)
+
+        # Seed 105 additional active topics under subj_active (so > 100 topics total)
+        extra_topics: list[Topic] = []
+        for idx in range(1, 106):
+            t = Topic(
+                subject_id=subj_active.id,
+                identifier=f"bulk-topic-{idx:03d}",
+                name=f"Bulk Topic {idx:03d}",
+                description=f"Bulk Topic {idx:03d}",
+                order_index=idx,
+                is_active=True,
+            )
+            db.add(t)
+            extra_topics.append(t)
+        db.flush()
+
+        target_topic = extra_topics[104]  # 105th bulk topic (beyond index 99)
+        inactive_topic = Topic(
+            subject_id=subj_active.id,
+            identifier="bulk-topic-inactive",
+            name="Bulk Topic Inactive",
+            description="Inactive topic",
+            order_index=999,
+            is_active=False,
+        )
+        db.add(inactive_topic)
+        db.flush()
+
+        item = PracticeItem(
+            topic_id=target_topic.id,
+            identifier="bulk-topic-105-item",
+            version=1,
+            status=ContentStatus.PUBLISHED,
+            question_type=PracticeQuestionType.MCQ,
+            title="Topic 105 Item",
+            prompt_markdown="Pick A",
+            difficulty=LearningDifficulty.BEGINNER,
+            content_hash=_sha256("bulk-105"),
+        )
+        db.add(item)
+        db.flush()
+
+        sess = PracticeSession(
+            user_id=u1.id,
+            status=PracticeSessionStatus.COMPLETED,
+            started_at=now,
+            completed_at=now,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(sess)
+        db.flush()
+        db.add(
+            PracticeSessionItem(
+                session_id=sess.id,
+                practice_item_id=item.id,
+                order_index=0,
+            )
+        )
+        db.flush()
+
+        for att_no, (ts, outcome) in enumerate(
+            [
+                (now - timedelta(minutes=1), PracticeOutcome.INCORRECT),
+                (now, PracticeOutcome.CORRECT),
+            ],
+            start=1,
+        ):
+            att = PracticeAttempt(
+                session_id=sess.id,
+                user_id=u1.id,
+                practice_item_id=item.id,
+                attempt_number=att_no,
+                status=PracticeAttemptStatus.EVALUATED,
+                submitted_at=ts,
+                created_at=ts,
+                updated_at=ts,
+            )
+            db.add(att)
+            db.flush()
+            db.add(
+                PracticeEvaluation(
+                    attempt_id=att.id,
+                    outcome=outcome,
+                    is_objectively_evaluable=True,
+                    counts_toward_practice_accuracy=True,
+                    evaluator_version="v1",
+                    feedback_summary=outcome.value,
+                    evaluated_at=ts,
+                )
+            )
+        db.commit()
+
+        svc = PracticeAnalyticsService(db)
+        queries: list[str] = []
+
+        def _fail_if_rollups_called(*_args: object, **_kwargs: object) -> object:
+            raise AssertionError(
+                "get_topic_rollups must not be called by get_topic_detail"
+            )
+
+        svc.repo.get_topic_rollups = _fail_if_rollups_called  # type: ignore[method-assign]
+
+        def _record(_conn, _cursor, stmt, _p, _c, _e) -> None:
+            queries.append(stmt)
+
+        event.listen(engine, "before_cursor_execute", _record)
+        try:
+            detail = svc.get_topic_detail(u1.id, target_topic.id)
+        finally:
+            event.remove(engine, "before_cursor_execute", _record)
+
+        assert detail.topic.topic_id == target_topic.id
+        assert detail.topic.topic_identifier == "bulk-topic-105"
+        assert detail.topic.available_practice_items_count == 1
+        assert detail.topic.practice.attempted_items_count == 1
+        assert detail.topic.practice.objective_attempts_total == 2
+        assert detail.topic.practice.correct_attempts == 1
+        assert detail.topic.practice.incorrect_attempts == 1
+        assert detail.topic.practice.objective_attempt_accuracy == 0.5
+        assert detail.topic.practice.objective_item_latest_accuracy == 1.0
+        assert detail.unassigned_objective.available_practice_items_count == 1
+        assert detail.unassigned_objective.practice.objective_attempts_total == 2
+
+        # Targeted lookup: no LIMIT 100 scan over unrelated topics
+        assert not any("LIMIT" in q.upper() for q in queries)
+
+        # Candidate isolation
+        other_detail = svc.get_topic_detail(u_empty.id, target_topic.id)
+        assert other_detail.topic.available_practice_items_count == 1
+        assert other_detail.topic.practice.attempted_items_count == 0
+        assert other_detail.topic.practice.objective_attempt_accuracy is None
+
+        # Missing & inactive still raise 404
+        with pytest.raises(PracticeAnalyticsNotFoundError):
+            svc.get_topic_detail(u1.id, uuid.uuid4())
+        with pytest.raises(PracticeAnalyticsNotFoundError):
+            svc.get_topic_detail(u1.id, inactive_topic.id)
     finally:
         db.close()
         engine.dispose()

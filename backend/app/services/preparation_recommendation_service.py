@@ -51,6 +51,7 @@ from app.services.recommendation_service import (
     RECOMMENDATION_AUDIT_DISCLAIMERS,
     RecommendationService,
 )
+from app.utils.taxonomy_validation import validate_taxonomy_filters
 
 PREPARATION_AUDIT_DISCLAIMERS: tuple[str, ...] = (
     *RECOMMENDATION_AUDIT_DISCLAIMERS,
@@ -775,40 +776,15 @@ class PreparationRecommendationService:
         subject_id: uuid.UUID | None,
         topic_id: uuid.UUID | None,
     ) -> None:
-        if discipline_id is not None:
-            disc = self.db.execute(
-                select(EngineeringDiscipline.id).where(
-                    EngineeringDiscipline.id == discipline_id,
-                    EngineeringDiscipline.is_active.is_(True),
-                )
-            ).scalar_one_or_none()
-            if disc is None:
-                raise PreparationFilterNotFoundError(
-                    "Engineering discipline not found or inactive."
-                )
-
-        if subject_id is not None:
-            subj = self.db.execute(
-                select(Subject.id).where(
-                    Subject.id == subject_id,
-                    Subject.is_active.is_(True),
-                )
-            ).scalar_one_or_none()
-            if subj is None:
-                raise PreparationFilterNotFoundError("Subject not found or inactive.")
-
-        if topic_id is not None:
-            topic = self.db.execute(
-                select(Topic.id)
-                .join(Subject, Subject.id == Topic.subject_id)
-                .where(
-                    Topic.id == topic_id,
-                    Topic.is_active.is_(True),
-                    Subject.is_active.is_(True),
-                )
-            ).scalar_one_or_none()
-            if topic is None:
-                raise PreparationFilterNotFoundError("Topic not found or inactive.")
+        validate_taxonomy_filters(
+            self.db,
+            discipline_id=discipline_id,
+            subject_id=subject_id,
+            topic_id=topic_id,
+            include_inactive=False,
+            not_found_exc=PreparationFilterNotFoundError,
+            validation_exc=PreparationValidationError,
+        )
 
     def _resolve_general_topics(
         self,
@@ -907,9 +883,9 @@ class PreparationRecommendationService:
         # Aggregate topic contexts & base deterministic rank
         topic_base_rank: dict[uuid.UUID, tuple[int, int, int, str, int, str]] = {}
         topic_meta: dict[uuid.UUID, tuple[str, str, int, uuid.UUID, str, str]] = {}
-        disciplines_by_topic: dict[uuid.UUID, dict[uuid.UUID, DisciplineContextRow]] = (
-            {}
-        )
+        disciplines_by_topic: dict[
+            uuid.UUID, dict[uuid.UUID, DisciplineContextRow]
+        ] = {}
 
         for r in tax_rows:
             tid = r.topic_id

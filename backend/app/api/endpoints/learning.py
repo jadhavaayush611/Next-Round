@@ -21,6 +21,7 @@ from app.schemas.learning_content import (
 )
 from app.services.learning_content_service import (
     ContentNotFoundError,
+    ContentValidationError,
     LearningContentService,
 )
 
@@ -67,6 +68,11 @@ def list_materials(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(err),
         ) from err
+    except ContentValidationError as err:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(err),
+        ) from err
     response.headers["X-Total-Count"] = str(total)
     return items
 
@@ -89,6 +95,11 @@ def get_material(
     except ContentNotFoundError as err:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(err),
+        ) from err
+    except ContentValidationError as err:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(err),
         ) from err
 
@@ -137,6 +148,11 @@ def list_external_resources(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(err),
         ) from err
+    except ContentValidationError as err:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(err),
+        ) from err
     response.headers["X-Total-Count"] = str(total)
     return items
 
@@ -149,14 +165,29 @@ def list_external_resources(
 )
 def get_topic_catalog(
     topic_id: uuid.UUID,
+    materials_limit: int = Query(default=20, ge=1, le=100),
+    materials_offset: int = Query(default=0, ge=0),
+    resources_limit: int = Query(default=20, ge=1, le=100),
+    resources_offset: int = Query(default=0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> TopicLearningCatalogResponse:
     service = LearningContentService(db)
     try:
-        return service.get_topic_catalog(topic_id)
+        return service.get_topic_catalog(
+            topic_id,
+            materials_limit=materials_limit,
+            materials_offset=materials_offset,
+            resources_limit=resources_limit,
+            resources_offset=resources_offset,
+        )
     except ContentNotFoundError as err:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(err),
+        ) from err
+    except ContentValidationError as err:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(err),
         ) from err

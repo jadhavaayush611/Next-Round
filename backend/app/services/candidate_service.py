@@ -38,6 +38,39 @@ class CandidateService:
     """
 
     @staticmethod
+    def _is_profile_user_uniqueness_conflict(exc: IntegrityError) -> bool:
+        """
+        Determine if an IntegrityError corresponds to a genuine violation of the
+        unique user_id constraint on candidate_profiles.
+        """
+        orig = getattr(exc, "orig", None)
+        diag = getattr(orig, "diag", None)
+        constraint_name = (getattr(diag, "constraint_name", None) or "").lower()
+        err_msg = f"{orig or ''} {exc}".lower()
+
+        if constraint_name in {
+            "ix_candidate_profiles_user_id",
+            "candidate_profiles_user_id_key",
+            "uq_candidate_profiles_user_id",
+        }:
+            return True
+        if (
+            "ix_candidate_profiles_user_id" in err_msg
+            or "candidate_profiles_user_id_key" in err_msg
+        ):
+            return True
+        if (
+            "unique constraint failed" in err_msg
+            and "candidate_profiles.user_id" in err_msg
+        ):
+            return True
+        if "duplicate key" in err_msg and (
+            "candidate_profiles" in err_msg or "key (user_id)=" in err_msg
+        ):
+            return True
+        return False
+
+    @staticmethod
     def _is_target_uniqueness_conflict(exc: IntegrityError) -> bool:
         """
         Determine if an IntegrityError corresponds to a genuine violation of the
@@ -80,7 +113,15 @@ class CandidateService:
         profile = self.profile_repo.get_by_user_id(user.id)
         if not profile:
             profile = CandidateProfile(user_id=user.id)
-            profile = self.profile_repo.create(profile)
+            try:
+                profile = self.profile_repo.create(profile)
+            except IntegrityError as exc:
+                self.db.rollback()
+                if self._is_profile_user_uniqueness_conflict(exc):
+                    existing = self.profile_repo.get_by_user_id(user.id)
+                    if existing is not None:
+                        return existing
+                raise
         return profile
 
     def create_profile(
@@ -102,7 +143,16 @@ class CandidateService:
             preferred_locations=profile_in.preferred_locations,
             graduation_year=profile_in.graduation_year,
         )
-        created = self.profile_repo.create(db_profile)
+        try:
+            created = self.profile_repo.create(db_profile)
+        except IntegrityError as exc:
+            self.db.rollback()
+            if self._is_profile_user_uniqueness_conflict(exc):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Candidate profile already exists for this user.",
+                ) from exc
+            raise
         return CandidateProfileResponse.model_validate(created)
 
     def update_profile(

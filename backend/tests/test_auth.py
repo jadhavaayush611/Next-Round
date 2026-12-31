@@ -19,7 +19,7 @@ def test_user_auth_flow(client: TestClient) -> None:
 
     # 2. Duplicate email prevention
     dup_response = client.post("/api/v1/auth/register", json=user_data)
-    assert dup_response.status_code == status.HTTP_400_BAD_REQUEST
+    assert dup_response.status_code == status.HTTP_409_CONFLICT
 
     # 3. Accessing /me without JWT token
     fail_response = client.get("/api/v1/users/me")

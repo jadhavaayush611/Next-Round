@@ -110,8 +110,151 @@ def test_user_service_duplicate_email_conflict(db: Session) -> None:
                 name="User Duplicate",
             )
         )
-    assert exc_info.value.status_code == status.HTTP_400_BAD_REQUEST
+    assert exc_info.value.status_code == status.HTTP_409_CONFLICT
     assert "Email is already registered" in exc_info.value.detail
+
+
+def test_user_service_duplicate_username_precheck_conflict(db: Session) -> None:
+    service = UserService(db)
+    service.register_user(
+        UserCreate(
+            email="u_pre_1@nextround.in",
+            password="password123",
+            name="User One",
+            username="taken_handle",
+        )
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        service.register_user(
+            UserCreate(
+                email="u_pre_2@nextround.in",
+                password="password123",
+                name="User Two",
+                username="taken_handle",
+            )
+        )
+    assert exc_info.value.status_code == status.HTTP_409_CONFLICT
+    assert "Username already exists" in exc_info.value.detail
+
+
+def test_user_service_simulated_email_and_username_race_409_and_session_recovery(
+    db: Session,
+) -> None:
+    from unittest.mock import patch
+
+    from sqlalchemy.exc import IntegrityError
+
+    service = UserService(db)
+
+    # Simulated concurrent email uniqueness IntegrityError
+    email_err = IntegrityError(
+        "UNIQUE constraint failed: users.email", params={}, orig=Exception()
+    )
+    with patch.object(service.user_repo, "create", side_effect=email_err):
+        with pytest.raises(HTTPException) as exc_info:
+            service.register_user(
+                UserCreate(
+                    email="race_email@nextround.in",
+                    password="password123",
+                    name="Race Email",
+                )
+            )
+        assert exc_info.value.status_code == status.HTTP_409_CONFLICT
+        assert "Email is already registered" in exc_info.value.detail
+        assert "UNIQUE constraint" not in str(exc_info.value.detail)
+
+    # Session must remain usable after rollback
+    created = service.register_user(
+        UserCreate(
+            email="after_race@nextround.in",
+            password="password123",
+            name="After Race",
+            username="after_race_user",
+        )
+    )
+    assert created.id is not None
+
+    # Simulated concurrent username uniqueness IntegrityError (PostgreSQL-style)
+    pg_username_err = IntegrityError(
+        'duplicate key value violates unique constraint "ix_users_username"',
+        params={},
+        orig=Exception(),
+    )
+    with patch.object(service.user_repo, "create", side_effect=pg_username_err):
+        with pytest.raises(HTTPException) as exc_info2:
+            service.register_user(
+                UserCreate(
+                    email="race_user2@nextround.in",
+                    password="password123",
+                    name="Race User 2",
+                    username="race_handle",
+                )
+            )
+        assert exc_info2.value.status_code == status.HTTP_409_CONFLICT
+        assert "Username already exists" in exc_info2.value.detail
+
+    # Session still usable
+    assert service.user_repo.get_by_email("after_race@nextround.in") is not None
+
+
+def test_user_service_profile_update_race_and_unrelated_integrity_error(
+    tmp_path: object,
+) -> None:
+    from pathlib import Path
+    from unittest.mock import patch
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.exc import IntegrityError
+    from sqlalchemy.orm import sessionmaker
+
+    from app.db.session import Base
+
+    assert isinstance(tmp_path, Path)
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'user_race.db'}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(bind=engine)
+    session_local = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    db = session_local()
+    try:
+        service = UserService(db)
+        user = service.register_user(
+            UserCreate(
+                email="upd_race@nextround.in",
+                password="password123",
+                name="Update Race",
+                username="upd_initial",
+            )
+        )
+
+        username_err = IntegrityError(
+            "UNIQUE constraint failed: users.username", params={}, orig=Exception()
+        )
+        with patch.object(service.user_repo, "update", side_effect=username_err):
+            with pytest.raises(HTTPException) as exc_info:
+                service.update_user_profile(user, UserUpdate(username="upd_new"))
+            assert exc_info.value.status_code == status.HTTP_409_CONFLICT
+            assert "Username already exists" in exc_info.value.detail
+
+        # Unrelated IntegrityError must be re-raised and session rolled back cleanly
+        unrelated_err = IntegrityError(
+            "NOT NULL constraint failed: users.name", params={}, orig=Exception()
+        )
+        with patch.object(service.user_repo, "create", side_effect=unrelated_err):
+            with pytest.raises(IntegrityError):
+                service.register_user(
+                    UserCreate(
+                        email="unrelated_err@nextround.in",
+                        password="password123",
+                        name="Unrelated",
+                    )
+                )
+
+        assert service.user_repo.get_by_email("upd_race@nextround.in") is not None
+    finally:
+        db.close()
+        engine.dispose()
 
 
 def test_user_persistence_and_soft_delete(db: Session) -> None:

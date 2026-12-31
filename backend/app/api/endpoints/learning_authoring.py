@@ -33,7 +33,9 @@ def _handle_service_error(err: Exception) -> HTTPException:
     if isinstance(err, ContentConflictError):
         return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(err))
     if isinstance(err, ContentValidationError):
-        return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(err))
+        return HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(err)
+        )
     return HTTPException(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(err)
     )

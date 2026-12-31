@@ -509,3 +509,273 @@ def test_upload_db_failure_cleans_up_stored_file(
     # Verify that no orphaned Resume record was created
     orphans = db.query(Resume).filter(Resume.storage_key == storage_key).all()
     assert len(orphans) == 0
+
+
+def _isolated_sqlite_session(tmp_path: object) -> tuple[Session, object]:
+    from pathlib import Path
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.db.session import Base
+
+    assert isinstance(tmp_path, Path)
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'resume_race.db'}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(bind=engine)
+    db = sessionmaker(autocommit=False, autoflush=False, bind=engine)()
+    return db, engine
+
+
+def test_upload_sqlite_version_conflict_retries_and_allocates_next_version(
+    tmp_path: object,
+) -> None:
+    """
+    Simulates a real SQLite transaction race where v1 is committed concurrently
+    before our insert, causing uq_resumes_user_version on attempt 1, then
+    rolling back, re-reading latest_version=1, and succeeding with version=2.
+    """
+    from pathlib import Path
+
+    from fastapi import UploadFile
+    from starlette.datastructures import Headers
+
+    from app.models.resume import ResumeStatus
+    from app.services.resume import ResumeService
+
+    assert isinstance(tmp_path, Path)
+    db, engine = _isolated_sqlite_session(tmp_path)
+    storage = LocalStorageService(root_dir=tmp_path / "storage")
+    try:
+        user = User(
+            email="resume_retry@nextround.in",
+            name="Retry User",
+            hashed_password="hashed_password",
+        )
+        db.add(user)
+        db.commit()
+        db.refresh(user)
+
+        svc = ResumeService(db, storage_service=storage)
+        upload = UploadFile(
+            file=io.BytesIO(b"%PDF-1.4 Concurrent upload content"),
+            filename="concurrent.pdf",
+            headers=Headers({"content-type": "application/pdf"}),
+        )
+
+        real_create = svc.resume_repo.create_resume
+        calls = 0
+
+        def _real_concurrent_winner_once(resume: Resume) -> Resume:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                with Session(engine) as s2:  # type: ignore[arg-type]
+                    winner = Resume(
+                        user_id=user.id,
+                        original_filename="winner.pdf",
+                        storage_key=f"users/{user.id}/resumes/{uuid.uuid4()}.pdf",
+                        mime_type="application/pdf",
+                        file_size=128,
+                        version=1,
+                        status=ResumeStatus.UPLOADED,
+                    )
+                    s2.add(winner)
+                    s2.commit()
+            return real_create(resume)
+
+        with patch.object(
+            svc.resume_repo, "create_resume", side_effect=_real_concurrent_winner_once
+        ):
+            created = svc.upload_resume(user, upload)
+
+        assert created.version == 2
+        assert storage.file_exists(created.storage_key) is True
+        assert calls == 2
+    finally:
+        db.close()
+        engine.dispose()  # type: ignore[attr-defined]
+
+
+def test_upload_exhausted_version_conflicts_returns_409_and_cleans_file(
+    tmp_path: object,
+) -> None:
+    from pathlib import Path
+
+    from fastapi import HTTPException, UploadFile
+    from sqlalchemy.exc import IntegrityError
+    from starlette.datastructures import Headers
+
+    from app.services.resume import ResumeService
+
+    assert isinstance(tmp_path, Path)
+    db, engine = _isolated_sqlite_session(tmp_path)
+    storage = LocalStorageService(root_dir=tmp_path / "storage")
+    try:
+        user = User(
+            email="resume_exhaust@nextround.in",
+            name="Exhaust User",
+            hashed_password="hashed_password",
+        )
+        db.add(user)
+        db.commit()
+        db.refresh(user)
+
+        svc = ResumeService(db, storage_service=storage)
+        saved_keys: list[str] = []
+        real_save = storage.save_file
+
+        def _track_save(
+            storage_key: str,
+            file_obj: io.BytesIO,
+            max_size_bytes: int | None = None,
+            chunk_size: int = 64 * 1024,
+        ) -> int:
+            saved_keys.append(storage_key)
+            return real_save(storage_key, file_obj, max_size_bytes, chunk_size)
+
+        version_err = IntegrityError(
+            "UNIQUE constraint failed: resumes.user_id, resumes.version",
+            params={},
+            orig=Exception(),
+        )
+        upload = UploadFile(
+            file=io.BytesIO(b"%PDF-1.4 Exhausted conflict"),
+            filename="exhaust.pdf",
+            headers=Headers({"content-type": "application/pdf"}),
+        )
+
+        with (
+            patch.object(storage, "save_file", side_effect=_track_save),
+            patch.object(svc.resume_repo, "create_resume", side_effect=version_err),
+        ):
+            with pytest.raises(HTTPException) as exc_info:
+                svc.upload_resume(user, upload)
+            assert exc_info.value.status_code == status.HTTP_409_CONFLICT
+
+        assert len(saved_keys) == 1
+        assert storage.file_exists(saved_keys[0]) is False
+    finally:
+        db.close()
+        engine.dispose()  # type: ignore[attr-defined]
+
+
+def test_upload_unrelated_integrity_error_never_retries_and_cleans_file(
+    client: TestClient, db: Session
+) -> None:
+    from fastapi import UploadFile
+    from sqlalchemy.exc import IntegrityError
+    from starlette.datastructures import Headers
+
+    from app.services.resume import ResumeService
+
+    get_auth_token(client, "resume_unrelated@nextround.in", "Unrelated User")
+    user = db.query(User).filter(User.email == "resume_unrelated@nextround.in").first()
+    assert user is not None
+
+    storage = LocalStorageService()
+    svc = ResumeService(db, storage_service=storage)
+    saved_keys: list[str] = []
+    real_save = storage.save_file
+
+    def _track_save(
+        storage_key: str,
+        file_obj: io.BytesIO,
+        max_size_bytes: int | None = None,
+        chunk_size: int = 64 * 1024,
+    ) -> int:
+        saved_keys.append(storage_key)
+        return real_save(storage_key, file_obj, max_size_bytes, chunk_size)
+
+    unrelated_err = IntegrityError(
+        "FOREIGN KEY constraint failed", params={}, orig=Exception()
+    )
+    upload = UploadFile(
+        file=io.BytesIO(b"%PDF-1.4 Unrelated integrity error"),
+        filename="unrelated.pdf",
+        headers=Headers({"content-type": "application/pdf"}),
+    )
+
+    with (
+        patch.object(storage, "save_file", side_effect=_track_save),
+        patch.object(
+            svc.resume_repo, "create_resume", side_effect=unrelated_err
+        ) as mock_create,
+    ):
+        with pytest.raises(IntegrityError):
+            svc.upload_resume(user, upload)
+        assert mock_create.call_count == 1
+
+    assert len(saved_keys) == 1
+    assert storage.file_exists(saved_keys[0]) is False
+
+
+def test_upload_postgres_advisory_lock_called_after_file_save_in_same_tx(
+    client: TestClient, db: Session
+) -> None:
+    from fastapi import UploadFile
+    from starlette.datastructures import Headers
+
+    from app.services.resume import ResumeService
+
+    get_auth_token(client, "resume_pg_order@nextround.in", "PG Order User")
+    user = db.query(User).filter(User.email == "resume_pg_order@nextround.in").first()
+    assert user is not None
+
+    storage = LocalStorageService()
+    svc = ResumeService(db, storage_service=storage)
+    events: list[str] = []
+
+    real_save = storage.save_file
+    real_execute = db.execute
+    real_latest = svc.resume_repo.get_latest_version
+    real_create = svc.resume_repo.create_resume
+
+    def _spy_save(*args: object, **kwargs: object) -> int:
+        events.append("save_file")
+        return real_save(*args, **kwargs)  # type: ignore[arg-type]
+
+    def _spy_execute(stmt: object, *args: object, **kwargs: object) -> object:
+        if "pg_advisory_xact_lock" in str(stmt):
+            events.append("pg_advisory_xact_lock")
+            return None
+        return real_execute(stmt, *args, **kwargs)  # type: ignore[arg-type]
+
+    def _spy_latest(uid: uuid.UUID) -> int:
+        events.append("get_latest_version")
+        return real_latest(uid)
+
+    def _spy_create(res: Resume) -> Resume:
+        events.append("create_resume")
+        return real_create(res)
+
+    upload = UploadFile(
+        file=io.BytesIO(b"%PDF-1.4 PG ordering"),
+        filename="pg_order.pdf",
+        headers=Headers({"content-type": "application/pdf"}),
+    )
+
+    created: Resume | None = None
+    try:
+        with (
+            patch.object(svc, "_is_postgres", return_value=True),
+            patch.object(storage, "save_file", side_effect=_spy_save),
+            patch.object(db, "execute", side_effect=_spy_execute),
+            patch.object(
+                svc.resume_repo, "get_latest_version", side_effect=_spy_latest
+            ),
+            patch.object(svc.resume_repo, "create_resume", side_effect=_spy_create),
+        ):
+            created = svc.upload_resume(user, upload)
+
+        assert events == [
+            "save_file",
+            "pg_advisory_xact_lock",
+            "get_latest_version",
+            "create_resume",
+        ]
+    finally:
+        if created is not None:
+            storage.delete_file(created.storage_key)

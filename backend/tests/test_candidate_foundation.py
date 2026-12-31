@@ -954,3 +954,115 @@ def test_create_target_unrelated_integrity_error_is_reraised(
             service.create_target(
                 user, CandidateTargetCreate(role_title="Backend", is_active=True)
             )
+
+
+def test_get_or_create_profile_concurrent_race_refetches_winning_profile(
+    tmp_path: object,
+) -> None:
+    """Simulated user_id uniqueness race in get_or_create_profile rolls back and returns winning profile."""
+    from pathlib import Path
+    from unittest.mock import patch
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.db.session import Base
+
+    assert isinstance(tmp_path, Path)
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'cand_race1.db'}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(bind=engine)
+    db = sessionmaker(autocommit=False, autoflush=False, bind=engine)()
+    try:
+        user = create_user_model(db, "profile_race_get_or_create")
+        winning_profile = CandidateProfile(user_id=user.id, graduation_year=2026)
+        db.add(winning_profile)
+        db.commit()
+        db.refresh(winning_profile)
+
+        service = CandidateService(db)
+        race_err = IntegrityError(
+            "UNIQUE constraint failed: candidate_profiles.user_id",
+            params={},
+            orig=Exception(),
+        )
+
+        with (
+            patch.object(
+                service.profile_repo,
+                "get_by_user_id",
+                side_effect=[None, winning_profile],
+            ),
+            patch.object(service.profile_repo, "create", side_effect=race_err),
+        ):
+            resolved = service.get_or_create_profile(user)
+            assert resolved.id == winning_profile.id
+
+        # Session remains usable after rollback
+        assert service.profile_repo.get_by_user_id(user.id) is not None
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_create_profile_duplicate_race_returns_409_and_unrelated_reraises(
+    tmp_path: object,
+) -> None:
+    from pathlib import Path
+    from unittest.mock import patch
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.db.session import Base
+    from app.schemas.candidate_profile import CandidateProfileCreate
+
+    assert isinstance(tmp_path, Path)
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'cand_race2.db'}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(bind=engine)
+    db = sessionmaker(autocommit=False, autoflush=False, bind=engine)()
+    try:
+        user = create_user_model(db, "profile_race_create")
+        service = CandidateService(db)
+
+        pg_race_err = IntegrityError(
+            'duplicate key value violates unique constraint "ix_candidate_profiles_user_id"',
+            params={},
+            orig=Exception(),
+        )
+        with (
+            patch.object(service.profile_repo, "get_by_user_id", return_value=None),
+            patch.object(service.profile_repo, "create", side_effect=pg_race_err),
+        ):
+            with pytest.raises(HTTPException) as exc_info:
+                service.create_profile(
+                    user, CandidateProfileCreate(graduation_year=2025)
+                )
+            assert exc_info.value.status_code == status.HTTP_409_CONFLICT
+            assert "already exists" in exc_info.value.detail.lower()
+
+        # Unrelated IntegrityError must be re-raised in both create_profile and get_or_create_profile
+        unrelated_err = IntegrityError(
+            "FOREIGN KEY constraint failed", params={}, orig=Exception()
+        )
+        with (
+            patch.object(service.profile_repo, "get_by_user_id", return_value=None),
+            patch.object(service.profile_repo, "create", side_effect=unrelated_err),
+        ):
+            with pytest.raises(IntegrityError):
+                service.create_profile(
+                    user, CandidateProfileCreate(graduation_year=2025)
+                )
+            with pytest.raises(IntegrityError):
+                service.get_or_create_profile(user)
+
+        # Session remains usable
+        assert db.query(User).filter(User.id == user.id).first() is not None
+    finally:
+        db.close()
+        engine.dispose()

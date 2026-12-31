@@ -30,6 +30,7 @@ from app.models.taxonomy import (
 )
 from app.models.user import User
 from app.services.taxonomy_service import (
+    PrerequisiteConflictError,
     PrerequisiteCycleError,
     PrerequisiteValidationError,
     TaxonomyService,
@@ -214,7 +215,7 @@ def test_shared_subjects_and_cross_discipline_skills(db: Session) -> None:
         select(Skill).where(Skill.canonical_name == "Python")
     ).scalar_one()
     service = TaxonomyService(db)
-    python_topics = service.list_topics(skill_id=python_skill.id)
+    python_topics, _ = service.list_topics(skill_id=python_skill.id)
     subject_identifiers = {t.subject_identifier for t in python_topics}
     assert {
         "engineering-mathematics",
@@ -255,8 +256,8 @@ def test_prerequisite_cycle_self_ref_and_duplicate_rejection(db: Session) -> Non
             )
             db.flush()
 
-    # Duplicate rejected
-    with pytest.raises(PrerequisiteValidationError):
+    # Duplicate rejected with conflict error (409)
+    with pytest.raises(PrerequisiteConflictError):
         service.add_topic_prerequisite(t3.id, t2.id)
 
     # 3-node cycle rejected: t3 -> t2 -> t1 already exists; adding t1 -> t3 would cycle
@@ -457,7 +458,79 @@ def test_candidate_disciplines_lifecycle_and_isolation(
         headers=headers_a,
         json={"discipline_ids": [str(mech.id)]},
     )
-    assert inactive_resp.status_code == status.HTTP_400_BAD_REQUEST
+    assert inactive_resp.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
+
+def test_taxonomy_skill_validation_hierarchy_and_prerequisite_conflicts(
+    client: TestClient, db: Session
+) -> None:
+    from unittest.mock import patch
+
+    from sqlalchemy.exc import IntegrityError
+
+    _seed_skills_and_competencies(db)
+    seed_taxonomy(db)
+    _, headers = _create_user_with_token(client, db, email="tax_stage24@example.com")
+
+    cs = db.execute(
+        select(EngineeringDiscipline).where(
+            EngineeringDiscipline.identifier == "computer-science"
+        )
+    ).scalar_one()
+    mech = db.execute(
+        select(EngineeringDiscipline).where(
+            EngineeringDiscipline.identifier == "mechanical-engineering"
+        )
+    ).scalar_one()
+    mech_subj = db.execute(
+        select(Subject).where(Subject.identifier == "thermodynamics")
+    ).scalar_one()
+    python_skill = db.execute(
+        select(Skill).where(Skill.canonical_name == "Python")
+    ).scalar_one()
+
+    # Unknown skill_id -> 404
+    unknown_skill_resp = client.get(
+        f"/api/v1/taxonomy/topics?skill_id={uuid.uuid4()}",
+        headers=headers,
+    )
+    assert unknown_skill_resp.status_code == status.HTTP_404_NOT_FOUND
+
+    # Valid skill_id continues to work
+    valid_skill_resp = client.get(
+        f"/api/v1/taxonomy/topics?skill_id={python_skill.id}",
+        headers=headers,
+    )
+    assert valid_skill_resp.status_code == status.HTTP_200_OK
+    assert len(valid_skill_resp.json()) >= 1
+
+    # Incompatible discipline_id + subject_id -> 422
+    mismatch_resp = client.get(
+        f"/api/v1/taxonomy/topics?discipline_id={cs.id}&subject_id={mech_subj.id}",
+        headers=headers,
+    )
+    assert mismatch_resp.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
+    # Inactive discipline -> 404
+    mech.is_active = False
+    db.commit()
+    inactive_disc_resp = client.get(
+        f"/api/v1/taxonomy/topics?discipline_id={mech.id}",
+        headers=headers,
+    )
+    assert inactive_disc_resp.status_code == status.HTTP_404_NOT_FOUND
+
+    # Unrelated IntegrityError in add_topic_prerequisite is re-raised
+    topics = db.execute(select(Topic).limit(2)).scalars().all()
+    assert len(topics) == 2
+    svc = TaxonomyService(db)
+    unrelated_err = IntegrityError(
+        "FOREIGN KEY constraint failed", params={}, orig=Exception()
+    )
+    with patch.object(db, "commit", side_effect=unrelated_err):
+        with pytest.raises(IntegrityError):
+            svc.add_topic_prerequisite(topics[0].id, topics[1].id)
+    db.rollback()
 
 
 @pytest.mark.postgres
@@ -671,3 +744,75 @@ def test_postgres_concurrent_candidate_discipline_replacement(
             )
     finally:
         harness.teardown()
+
+
+def test_taxonomy_endpoints_pagination_ordering_and_bounds(
+    client: TestClient, db: Session
+) -> None:
+    _seed_skills_and_competencies(db)
+    seed_taxonomy(db)
+    _, headers = _create_user_with_token(client, db, email="tax_pag@example.com")
+
+    cs = db.execute(
+        select(EngineeringDiscipline).where(
+            EngineeringDiscipline.identifier == "computer-science"
+        )
+    ).scalar_one()
+
+    for path in (
+        "/api/v1/taxonomy/disciplines",
+        "/api/v1/taxonomy/subjects",
+        "/api/v1/taxonomy/topics",
+    ):
+        # Default pagination & bare-array body + X-Total-Count
+        r_default = client.get(path, headers=headers)
+        assert r_default.status_code == status.HTTP_200_OK
+        assert isinstance(r_default.json(), list)
+        total = int(r_default.headers["X-Total-Count"])
+        assert total >= len(r_default.json())
+
+        # limit=100 & limit=1 across pages -> stable ordering
+        r_all = client.get(f"{path}?limit=100&offset=0", headers=headers)
+        assert r_all.status_code == status.HTTP_200_OK
+        all_ids = [row["id"] for row in r_all.json()]
+        if total >= 2:
+            p1 = client.get(f"{path}?limit=1&offset=0", headers=headers)
+            p2 = client.get(f"{path}?limit=1&offset=1", headers=headers)
+            assert p1.status_code == status.HTTP_200_OK
+            assert p2.status_code == status.HTTP_200_OK
+            assert p1.headers["X-Total-Count"] == str(total)
+            assert p2.headers["X-Total-Count"] == str(total)
+            assert [p1.json()[0]["id"], p2.json()[0]["id"]] == all_ids[:2]
+
+        # Empty page with nonzero total
+        r_empty = client.get(f"{path}?limit=20&offset={total + 10}", headers=headers)
+        assert r_empty.status_code == status.HTTP_200_OK
+        assert r_empty.json() == []
+        assert r_empty.headers["X-Total-Count"] == str(total)
+
+        # Bounds -> 422
+        assert (
+            client.get(f"{path}?limit=101", headers=headers).status_code
+            == status.HTTP_422_UNPROCESSABLE_CONTENT
+        )
+        assert (
+            client.get(f"{path}?offset=-1", headers=headers).status_code
+            == status.HTTP_422_UNPROCESSABLE_CONTENT
+        )
+
+    # Filtered subjects & topics apply filter before pagination
+    r_cs_subj = client.get(
+        f"/api/v1/taxonomy/subjects?discipline_id={cs.id}&limit=1&offset=0",
+        headers=headers,
+    )
+    assert r_cs_subj.status_code == status.HTTP_200_OK
+    assert int(r_cs_subj.headers["X-Total-Count"]) >= 1
+    assert len(r_cs_subj.json()) == 1
+
+    r_cs_topics = client.get(
+        f"/api/v1/taxonomy/topics?discipline_id={cs.id}&limit=1&offset=0",
+        headers=headers,
+    )
+    assert r_cs_topics.status_code == status.HTTP_200_OK
+    assert int(r_cs_topics.headers["X-Total-Count"]) >= 1
+    assert len(r_cs_topics.json()) == 1

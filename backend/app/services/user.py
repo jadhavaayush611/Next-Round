@@ -1,7 +1,9 @@
 import uuid
 from datetime import UTC, datetime
+from typing import Literal
 
 from fastapi import HTTPException, status
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.security import create_access_token, get_password_hash, verify_password
@@ -13,7 +15,42 @@ from app.schemas.user import UserCreate, UserUpdate
 
 class UserService:
     def __init__(self, db: Session):
+        self.db = db
         self.user_repo = UserRepository(db)
+
+    @staticmethod
+    def _classify_uniqueness_conflict(
+        exc: IntegrityError,
+    ) -> Literal["email", "username"] | None:
+        """
+        Classify an IntegrityError as a genuine email or username uniqueness conflict
+        across SQLite and PostgreSQL error representations.
+        """
+        orig = getattr(exc, "orig", None)
+        diag = getattr(orig, "diag", None)
+        constraint_name = (getattr(diag, "constraint_name", None) or "").lower()
+        err_msg = f"{orig or ''} {exc}".lower()
+
+        if (
+            constraint_name in {"ix_users_email", "users_email_key", "uq_users_email"}
+            or "ix_users_email" in err_msg
+            or "users_email_key" in err_msg
+            or "users.email" in err_msg
+            or "key (email)=" in err_msg
+        ):
+            return "email"
+
+        if (
+            constraint_name
+            in {"ix_users_username", "users_username_key", "uq_users_username"}
+            or "ix_users_username" in err_msg
+            or "users_username_key" in err_msg
+            or "users.username" in err_msg
+            or "key (username)=" in err_msg
+        ):
+            return "username"
+
+        return None
 
     def get_user_by_id(self, user_id: uuid.UUID) -> User:
         """Fetch user by ID or raise 404 Not Found."""
@@ -41,11 +78,11 @@ class UserService:
             )
 
     def register_user(self, user_in: UserCreate) -> User:
-        """Register a new user, verifying email uniqueness and hashing the password."""
+        """Register a new user, verifying email/username uniqueness and hashing the password."""
         existing_user = self.user_repo.get_by_email(user_in.email)
         if existing_user:
             raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
+                status_code=status.HTTP_409_CONFLICT,
                 detail="Email is already registered.",
             )
 
@@ -64,7 +101,22 @@ class UserService:
             name=user_in.name,
             username=user_in.username,
         )
-        return self.user_repo.create(db_user)
+        try:
+            return self.user_repo.create(db_user)
+        except IntegrityError as exc:
+            self.db.rollback()
+            conflict = self._classify_uniqueness_conflict(exc)
+            if conflict == "email":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Email is already registered.",
+                ) from exc
+            if conflict == "username":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Username already exists.",
+                ) from exc
+            raise
 
     def authenticate_user(self, email: str, plain_password: str) -> Token:
         """Authenticate user using email and password, returning a JWT access token."""
@@ -99,4 +151,19 @@ class UserService:
             self.validate_username_uniqueness(update_data["username"], user.id)
 
         update_data["updated_at"] = datetime.now(UTC)
-        return self.user_repo.update(user, update_data)
+        try:
+            return self.user_repo.update(user, update_data)
+        except IntegrityError as exc:
+            self.db.rollback()
+            conflict = self._classify_uniqueness_conflict(exc)
+            if conflict == "username":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Username already exists.",
+                ) from exc
+            if conflict == "email":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Email is already registered.",
+                ) from exc
+            raise

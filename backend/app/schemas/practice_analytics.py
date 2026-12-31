@@ -278,11 +278,14 @@ class DisciplineAnalyticsResponse(BaseModel):
 
 
 class DisciplineAnalyticsListResponse(BaseModel):
-    """Envelope for discipline-scoped practice analytics."""
+    """Paginated envelope for discipline-scoped practice analytics."""
 
     model_config = ConfigDict(extra="forbid")
 
     items: list[DisciplineAnalyticsResponse]
+    total: int
+    limit: int
+    offset: int
     since: datetime | None = None
     disclaimers: list[str] = Field(default_factory=list)
 
@@ -317,11 +320,14 @@ class SubjectAnalyticsResponse(BaseModel):
 
 
 class SubjectAnalyticsListResponse(BaseModel):
-    """Envelope for subject-scoped practice analytics."""
+    """Paginated envelope for subject-scoped practice analytics."""
 
     model_config = ConfigDict(extra="forbid")
 
     items: list[SubjectAnalyticsResponse]
+    total: int
+    limit: int
+    offset: int
     since: datetime | None = None
     disclaimers: list[str] = Field(default_factory=list)
 

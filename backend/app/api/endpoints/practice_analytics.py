@@ -159,22 +159,31 @@ def get_topic_practice_analytics_detail(
     status_code=status.HTTP_200_OK,
     summary="List discipline-scoped practice analytics",
     description=(
-        "Returns practice analytics per engineering discipline, enriched with optional "
+        "Returns paginated practice analytics per engineering discipline, enriched with optional "
         "candidate discipline preferences. " + _SINCE_DOC
     ),
 )
 def list_discipline_practice_analytics(
+    response: Response,
     since: datetime | None = Query(default=None, description=_SINCE_DOC),
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> DisciplineAnalyticsListResponse:
     service = PracticeAnalyticsService(db)
     try:
-        items = service.list_disciplines(current_user.id, since=since)
+        items, total = service.list_disciplines(
+            current_user.id, since=since, limit=limit, offset=offset
+        )
     except PracticeAnalyticsError as err:
         raise _map_analytics_error(err) from err
+    response.headers["X-Total-Count"] = str(total)
     return DisciplineAnalyticsListResponse(
         items=[DisciplineAnalyticsResponse.from_view(item) for item in items],
+        total=total,
+        limit=limit,
+        offset=offset,
         since=service._normalize_since(since),
         disclaimers=list(PRACTICE_ANALYTICS_DISCLAIMERS),
     )
@@ -186,25 +195,36 @@ def list_discipline_practice_analytics(
     status_code=status.HTTP_200_OK,
     summary="List subject-scoped practice analytics",
     description=(
-        "Returns practice analytics per engineering subject, optionally filtered by "
+        "Returns paginated practice analytics per engineering subject, optionally filtered by "
         "discipline_id. " + _SINCE_DOC
     ),
 )
 def list_subject_practice_analytics(
+    response: Response,
     discipline_id: uuid.UUID | None = Query(default=None),
     since: datetime | None = Query(default=None, description=_SINCE_DOC),
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> SubjectAnalyticsListResponse:
     service = PracticeAnalyticsService(db)
     try:
-        items = service.list_subjects(
-            current_user.id, discipline_id=discipline_id, since=since
+        items, total = service.list_subjects(
+            current_user.id,
+            discipline_id=discipline_id,
+            since=since,
+            limit=limit,
+            offset=offset,
         )
     except PracticeAnalyticsError as err:
         raise _map_analytics_error(err) from err
+    response.headers["X-Total-Count"] = str(total)
     return SubjectAnalyticsListResponse(
         items=[SubjectAnalyticsResponse.from_view(item) for item in items],
+        total=total,
+        limit=limit,
+        offset=offset,
         since=service._normalize_since(since),
         disclaimers=list(PRACTICE_ANALYTICS_DISCLAIMERS),
     )

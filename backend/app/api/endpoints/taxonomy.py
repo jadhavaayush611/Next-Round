@@ -1,6 +1,6 @@
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
@@ -14,7 +14,11 @@ from app.schemas.taxonomy import (
     TopicPrerequisiteResponse,
     TopicSummaryResponse,
 )
-from app.services.taxonomy_service import TaxonomyNotFoundError, TaxonomyService
+from app.services.taxonomy_service import (
+    TaxonomyNotFoundError,
+    TaxonomyService,
+    TaxonomyValidationError,
+)
 
 router = APIRouter()
 
@@ -26,11 +30,22 @@ router = APIRouter()
     summary="List active engineering disciplines",
 )
 def list_disciplines(
+    response: Response,
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[DisciplineResponse]:
     service = TaxonomyService(db)
-    return service.list_disciplines()
+    try:
+        items, total = service.list_disciplines(limit=limit, offset=offset)
+    except TaxonomyValidationError as err:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(err),
+        ) from err
+    response.headers["X-Total-Count"] = str(total)
+    return items
 
 
 @router.get(
@@ -40,21 +55,33 @@ def list_disciplines(
     summary="List active subjects, optionally filtered by discipline",
 )
 def list_subjects(
+    response: Response,
     discipline_id: uuid.UUID | None = Query(
         default=None,
         description="Optional engineering discipline ID to filter subjects",
     ),
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[SubjectResponse]:
     service = TaxonomyService(db)
     try:
-        return service.list_subjects(discipline_id=discipline_id)
+        items, total = service.list_subjects(
+            discipline_id=discipline_id, limit=limit, offset=offset
+        )
     except TaxonomyNotFoundError as err:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(err),
         ) from err
+    except TaxonomyValidationError as err:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(err),
+        ) from err
+    response.headers["X-Total-Count"] = str(total)
+    return items
 
 
 @router.get(
@@ -64,6 +91,7 @@ def list_subjects(
     summary="List active topics, optionally filtered by discipline, subject, or skill",
 )
 def list_topics(
+    response: Response,
     discipline_id: uuid.UUID | None = Query(
         default=None,
         description="Optional engineering discipline ID filter",
@@ -76,21 +104,32 @@ def list_topics(
         default=None,
         description="Optional canonical skill ID filter",
     ),
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[TopicSummaryResponse]:
     service = TaxonomyService(db)
     try:
-        return service.list_topics(
+        items, total = service.list_topics(
             discipline_id=discipline_id,
             subject_id=subject_id,
             skill_id=skill_id,
+            limit=limit,
+            offset=offset,
         )
     except TaxonomyNotFoundError as err:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(err),
         ) from err
+    except TaxonomyValidationError as err:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(err),
+        ) from err
+    response.headers["X-Total-Count"] = str(total)
+    return items
 
 
 @router.get(
@@ -110,6 +149,11 @@ def get_topic_detail(
     except TaxonomyNotFoundError as err:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(err),
+        ) from err
+    except TaxonomyValidationError as err:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(err),
         ) from err
 
@@ -133,6 +177,11 @@ def get_topic_prerequisites(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(err),
         ) from err
+    except TaxonomyValidationError as err:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(err),
+        ) from err
 
 
 @router.get(
@@ -152,5 +201,10 @@ def get_topic_mappings(
     except TaxonomyNotFoundError as err:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(err),
+        ) from err
+    except TaxonomyValidationError as err:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(err),
         ) from err

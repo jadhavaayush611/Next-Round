@@ -498,6 +498,36 @@ def test_filters_pagination_and_validation_errors(
         str(topic_sql.id)
     ]
 
+    # Incompatible hierarchy combinations -> 422
+    other_disc = EngineeringDiscipline(
+        identifier="prep-other-disc",
+        name="Other Discipline",
+        description="Unlinked discipline",
+        is_active=True,
+    )
+    db.add(other_disc)
+    db.commit()
+
+    for params in [
+        {"discipline_id": str(other_disc.id), "subject_id": str(subj_1.id)},
+        {"subject_id": str(subj_1.id), "topic_id": str(topic_sql.id)},
+        {"discipline_id": str(other_disc.id), "topic_id": str(topic_sql.id)},
+    ]:
+        r_bad = client.get(
+            "/api/v1/preparation/recommendations",
+            params=params,
+            headers=headers,
+        )
+        assert r_bad.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
+    # Missing entity -> 404
+    r_missing = client.get(
+        "/api/v1/preparation/recommendations",
+        params={"discipline_id": str(uuid.uuid4())},
+        headers=headers,
+    )
+    assert r_missing.status_code == status.HTTP_404_NOT_FOUND
+
     # pagination and items_per_group_limit
     r_page = client.get(
         "/api/v1/preparation/recommendations",
