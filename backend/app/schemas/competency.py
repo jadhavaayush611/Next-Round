@@ -2,7 +2,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 from app.models.competency import CompetencyDimension
 
@@ -99,6 +99,16 @@ class CompetencyUpdate(BaseModel):
         if not stripped:
             raise ValueError("description cannot be empty")
         return stripped
+
+    @model_validator(mode="after")
+    def validate_non_nullable_explicit_fields(self) -> "CompetencyUpdate":
+        for field_name in ("name", "description", "dimension", "is_active"):
+            if (
+                field_name in self.model_fields_set
+                and getattr(self, field_name) is None
+            ):
+                raise ValueError(f"{field_name} cannot be null")
+        return self
 
 
 class CompetencyResponse(BaseModel):

@@ -151,6 +151,26 @@ class CompetencyService:
         )
         return [self._to_response(c) for c in records]
 
+    def list_competencies_paginated(
+        self,
+        skill_id: uuid.UUID | None = None,
+        dimension: CompetencyDimension | None = None,
+        is_active: bool | None = None,
+        search: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[CompetencyResponse], int]:
+        """List competencies with filtering, search, pagination, and total count."""
+        records, total = self.competency_repo.list_paginated(
+            skill_id=skill_id,
+            dimension=dimension,
+            is_active=is_active,
+            search=search,
+            limit=limit,
+            offset=offset,
+        )
+        return [self._to_response(c) for c in records], total
+
     def update_competency(
         self, competency_id: uuid.UUID, update_in: CompetencyUpdate
     ) -> CompetencyResponse:

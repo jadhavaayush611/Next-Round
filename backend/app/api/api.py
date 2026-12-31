@@ -9,6 +9,7 @@ from app.api.endpoints import (
     candidate_profiles,
     candidate_skills,
     candidate_targets,
+    competencies,
     evidence_sources,
     learning,
     learning_authoring,
@@ -141,4 +142,11 @@ api_router.include_router(
     study_plans.router,
     prefix="/study-plans",
     tags=["study-plans"],
+)
+
+# Competency Authoring (Phase 6.8 Stage 5.2)
+api_router.include_router(
+    competencies.router,
+    prefix="/competencies",
+    tags=["competencies"],
 )
