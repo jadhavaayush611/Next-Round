@@ -1,5 +1,5 @@
 import uuid
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -18,6 +18,14 @@ class SkillRepository(BaseRepository[Skill]):
     def get_by_id(self, skill_id: uuid.UUID) -> Skill | None:
         """Fetch skill by primary key UUID."""
         return self.get(skill_id)
+
+    def get_by_ids(self, skill_ids: Collection[uuid.UUID]) -> Sequence[Skill]:
+        """Batch-fetch canonical skills by UUIDs in a single query."""
+        unique_ids = list(dict.fromkeys(skill_ids))
+        if not unique_ids:
+            return []
+        stmt = select(self.model).where(self.model.id.in_(unique_ids))
+        return self.db.execute(stmt).scalars().all()
 
     def get_by_canonical_name(self, name: str) -> Skill | None:
         """

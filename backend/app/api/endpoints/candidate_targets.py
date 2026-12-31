@@ -19,6 +19,8 @@ from app.schemas.candidate_target import (
 from app.schemas.recommendation import GapCategory, TargetRecommendationsReport
 from app.schemas.role_gap_analysis import RoleGapAnalysisReport
 from app.schemas.role_requirement import (
+    RoleRequirementBulkConfirmRequest,
+    RoleRequirementBulkConfirmResponse,
     RoleRequirementCreate,
     RoleRequirementPreviewResponse,
     RoleRequirementResponse,
@@ -239,6 +241,24 @@ def get_preview_target_requirements(
     """Idempotent retrieval of parsed role requirements for a candidate target."""
     service = RoleRequirementService(db)
     return service.preview_requirements(current_user, target_id)
+
+
+@router.post(
+    "/{target_id}/requirements/confirm",
+    response_model=RoleRequirementBulkConfirmResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Confirm and persist parsed role requirements",
+    description="Atomically materializes candidate-reviewed role requirements for a target, deduplicating equivalent entries and rejecting conflicting skill mappings.",
+)
+def confirm_target_requirements(
+    target_id: uuid.UUID,
+    payload: RoleRequirementBulkConfirmRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> RoleRequirementBulkConfirmResponse:
+    """Bulk confirm candidate-reviewed role requirements for a target."""
+    service = RoleRequirementService(db)
+    return service.confirm_requirements(current_user, target_id, payload)
 
 
 @router.get(

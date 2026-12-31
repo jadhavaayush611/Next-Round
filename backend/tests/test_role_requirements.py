@@ -746,3 +746,582 @@ def test_postgresql_dialect_ddl_compilation() -> None:
     assert len(target_idx) == 1
     assert len(skill_idx) == 1
     assert len(target_created_idx) == 1
+
+
+# =============================================================================
+# 6. Stage 3.2 Bulk JD Requirement Confirmation Tests
+# =============================================================================
+
+
+def test_bulk_confirm_requirements_success_omission_and_idempotency(
+    client: TestClient, db: Session
+) -> None:
+    """
+    Verifies preview -> selective confirm (omitted preview items stay unpersisted),
+    verbatim text preservation, batched skill lookup, and repeated-confirm idempotency.
+    """
+    from unittest.mock import patch
+
+    user = create_test_user(db)
+    _, target = create_test_profile_and_target(db, user)
+    target.job_description = (
+        "Requirements:\n"
+        "- Strong Python experience\n"
+        "- PostgreSQL tuning\n"
+        "- B.S. in Computer Science\n"
+    )
+    db.commit()
+    py_skill = create_test_skill(db, name="Python", category="Language")
+    pg_skill = Skill(canonical_name="PostgreSQL", category="Database", aliases=[])
+    db.add(pg_skill)
+    db.commit()
+    db.refresh(pg_skill)
+
+    from app.core.security import create_access_token
+
+    headers = {"Authorization": f"Bearer {create_access_token(subject=user.id)}"}
+
+    # 1. Preview extracts 3 items without persisting
+    prev_resp = client.get(
+        f"/api/v1/candidate-targets/{target.id}/requirements/preview",
+        headers=headers,
+    )
+    assert prev_resp.status_code == status.HTTP_200_OK
+    assert prev_resp.json()["total_extracted"] == 3
+    assert (
+        client.get(
+            f"/api/v1/candidate-targets/{target.id}/requirements", headers=headers
+        ).json()
+        == []
+    )
+
+    # 2. Candidate omits the 3rd item and confirms 2 items; verify batched get_by_ids
+    payload = {
+        "requirements": [
+            {
+                "requirement_text": "  Strong Python experience  ",
+                "requirement_type": "SKILL",
+                "importance": "REQUIRED",
+                "skill_id": str(py_skill.id),
+            },
+            {
+                "requirement_text": "PostgreSQL tuning",
+                "requirement_type": "SKILL",
+                "importance": "PREFERRED",
+                "skill_id": str(pg_skill.id),
+            },
+        ]
+    }
+    with patch(
+        "app.repositories.skill.SkillRepository.get_by_ids",
+        wraps=RoleRequirementService(db).skill_repo.get_by_ids,
+    ) as spy_batch:
+        resp = client.post(
+            f"/api/v1/candidate-targets/{target.id}/requirements/confirm",
+            json=payload,
+            headers=headers,
+        )
+        assert spy_batch.call_count == 1
+
+    assert resp.status_code == status.HTTP_200_OK, resp.text
+    data = resp.json()
+    assert data["candidate_target_id"] == str(target.id)
+    assert data["created_count"] == 2
+    assert data["reused_count"] == 0
+    assert len(data["requirements"]) == 2
+    # Verbatim text preserved (leading/trailing spaces not stripped) & server-assigned source_type
+    assert data["requirements"][0]["requirement_text"] == "  Strong Python experience  "
+    assert data["requirements"][0]["source_type"] == "JOB_DESCRIPTION"
+    assert data["requirements"][1]["source_type"] == "JOB_DESCRIPTION"
+
+    # Omitted item was NOT persisted
+    listed = client.get(
+        f"/api/v1/candidate-targets/{target.id}/requirements", headers=headers
+    ).json()
+    assert len(listed) == 2
+
+    # 3. Repeated confirmation is idempotent
+    resp_repeat = client.post(
+        f"/api/v1/candidate-targets/{target.id}/requirements/confirm",
+        json=payload,
+        headers=headers,
+    )
+    assert resp_repeat.status_code == status.HTTP_200_OK
+    rep_data = resp_repeat.json()
+    assert rep_data["created_count"] == 0
+    assert rep_data["reused_count"] == 2
+    assert len(rep_data["requirements"]) == 2
+
+
+def test_bulk_confirm_validation_ownership_and_batch_duplicates(
+    client: TestClient, db: Session
+) -> None:
+    from app.core.security import create_access_token
+
+    owner = create_test_user(db)
+    other = create_test_user(db)
+    _, target = create_test_profile_and_target(db, owner)
+    py_skill = create_test_skill(db, name="Python", category="Language")
+    go_skill = Skill(canonical_name="Go", category="Language", aliases=[])
+    db.add(go_skill)
+    db.commit()
+    db.refresh(go_skill)
+
+    h_owner = {"Authorization": f"Bearer {create_access_token(subject=owner.id)}"}
+    h_other = {"Authorization": f"Bearer {create_access_token(subject=other.id)}"}
+
+    # Unowned / missing target -> 404
+    valid_one = {
+        "requirements": [
+            {
+                "requirement_text": "Python",
+                "requirement_type": "SKILL",
+                "importance": "REQUIRED",
+                "skill_id": str(py_skill.id),
+            }
+        ]
+    }
+    assert (
+        client.post(
+            f"/api/v1/candidate-targets/{target.id}/requirements/confirm",
+            json=valid_one,
+            headers=h_other,
+        ).status_code
+        == status.HTTP_404_NOT_FOUND
+    )
+    assert (
+        client.post(
+            f"/api/v1/candidate-targets/{uuid.uuid4()}/requirements/confirm",
+            json=valid_one,
+            headers=h_owner,
+        ).status_code
+        == status.HTTP_404_NOT_FOUND
+    )
+
+    # Empty, whitespace text, invalid enum, skill_id on non-SKILL, unknown skill_id -> 422
+    bad_payloads = [
+        {"requirements": []},
+        {
+            "requirements": [
+                {
+                    "requirement_text": "   ",
+                    "requirement_type": "SKILL",
+                    "importance": "REQUIRED",
+                }
+            ]
+        },
+        {
+            "requirements": [
+                {
+                    "requirement_text": "Valid",
+                    "requirement_type": "INVALID_TYPE",
+                    "importance": "REQUIRED",
+                }
+            ]
+        },
+        {
+            "requirements": [
+                {
+                    "requirement_text": "3+ years backend",
+                    "requirement_type": "EXPERIENCE",
+                    "importance": "REQUIRED",
+                    "skill_id": str(py_skill.id),
+                }
+            ]
+        },
+        {
+            "requirements": [
+                {
+                    "requirement_text": "Unknown skill",
+                    "requirement_type": "SKILL",
+                    "importance": "REQUIRED",
+                    "skill_id": str(uuid.uuid4()),
+                }
+            ]
+        },
+        # Conflicting non-null skill_ids inside one batch -> 422
+        {
+            "requirements": [
+                {
+                    "requirement_text": "Backend language",
+                    "requirement_type": "SKILL",
+                    "importance": "REQUIRED",
+                    "skill_id": str(py_skill.id),
+                },
+                {
+                    "requirement_text": "  backend   language ",
+                    "requirement_type": "SKILL",
+                    "importance": "REQUIRED",
+                    "skill_id": str(go_skill.id),
+                },
+            ]
+        },
+        # Conflicting importance values inside one batch -> 422
+        {
+            "requirements": [
+                {
+                    "requirement_text": "Container orchestration",
+                    "requirement_type": "SKILL",
+                    "importance": "REQUIRED",
+                },
+                {
+                    "requirement_text": "  container orchestration ",
+                    "requirement_type": "SKILL",
+                    "importance": "PREFERRED",
+                },
+            ]
+        },
+        # Caller-supplied source_type is forbidden -> 422
+        {
+            "requirements": [
+                {
+                    "requirement_text": "Python",
+                    "requirement_type": "SKILL",
+                    "importance": "REQUIRED",
+                    "source_type": "CURATED_ROLE",
+                }
+            ]
+        },
+    ]
+    for bad in bad_payloads:
+        res = client.post(
+            f"/api/v1/candidate-targets/{target.id}/requirements/confirm",
+            json=bad,
+            headers=h_owner,
+        )
+        assert res.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
+    # Exact logical duplicates within one batch preserve FIRST item's text and merge skill_id
+    dup_batch = {
+        "requirements": [
+            {
+                "requirement_text": "Go Programming",
+                "requirement_type": "SKILL",
+                "importance": "REQUIRED",
+                "skill_id": None,
+            },
+            {
+                "requirement_text": "  go   programming ",
+                "requirement_type": "SKILL",
+                "importance": "REQUIRED",
+                "skill_id": str(go_skill.id),
+            },
+        ]
+    }
+    res_dup = client.post(
+        f"/api/v1/candidate-targets/{target.id}/requirements/confirm",
+        json=dup_batch,
+        headers=h_owner,
+    )
+    assert res_dup.status_code == status.HTTP_200_OK
+    assert res_dup.json()["created_count"] == 1
+    assert res_dup.json()["requirements"][0]["requirement_text"] == "Go Programming"
+    assert res_dup.json()["requirements"][0]["skill_id"] == str(go_skill.id)
+    assert res_dup.json()["requirements"][0]["source_type"] == "JOB_DESCRIPTION"
+
+
+def test_bulk_confirm_conflict_409_and_atomic_rollback(tmp_path: object) -> None:
+    """
+    Uses an isolated SQLite session to verify real commit/rollback atomicity:
+    - Existing unmapped -> mapped confirmation => 409, no mutation.
+    - Existing mapped -> conflicting mapping => 409, no mutation.
+    - Batch with 1 valid new item + 1 conflicting item => atomic rollback (0 new rows).
+    """
+    from pathlib import Path
+
+    from fastapi import HTTPException
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from app.db.session import Base
+    from app.schemas.role_requirement import (
+        RoleRequirementBulkConfirmRequest,
+        RoleRequirementConfirmItem,
+    )
+
+    assert isinstance(tmp_path, Path)
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'req_confirm_atomicity.db'}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(bind=engine)
+    db = sessionmaker(autocommit=False, autoflush=False, bind=engine)()
+    try:
+        user = create_test_user(db)
+        _, target = create_test_profile_and_target(db, user)
+        py_skill = create_test_skill(db, name="Python", category="Language")
+        rs_skill = Skill(canonical_name="Rust", category="Language", aliases=[])
+        db.add(rs_skill)
+        db.commit()
+        db.refresh(rs_skill)
+        svc = RoleRequirementService(db)
+
+        # Seed 1 unmapped and 1 mapped requirement
+        svc.confirm_requirements(
+            user,
+            target.id,
+            RoleRequirementBulkConfirmRequest(
+                requirements=[
+                    RoleRequirementConfirmItem(
+                        requirement_text="Systems programming",
+                        requirement_type=RequirementType.SKILL,
+                        importance=RequirementImportance.REQUIRED,
+                        skill_id=None,
+                    ),
+                    RoleRequirementConfirmItem(
+                        requirement_text="Python proficiency",
+                        requirement_type=RequirementType.SKILL,
+                        importance=RequirementImportance.REQUIRED,
+                        skill_id=py_skill.id,
+                    ),
+                ]
+            ),
+        )
+
+        # 1. Existing unmapped -> mapped => 409 + atomic rollback of brand-new item
+        with pytest.raises(HTTPException) as exc1:
+            svc.confirm_requirements(
+                user,
+                target.id,
+                RoleRequirementBulkConfirmRequest(
+                    requirements=[
+                        RoleRequirementConfirmItem(
+                            requirement_text="Brand new item before conflict",
+                            requirement_type=RequirementType.QUALIFICATION,
+                            importance=RequirementImportance.PREFERRED,
+                        ),
+                        RoleRequirementConfirmItem(
+                            requirement_text="Systems programming",
+                            requirement_type=RequirementType.SKILL,
+                            importance=RequirementImportance.REQUIRED,
+                            skill_id=rs_skill.id,
+                        ),
+                    ]
+                ),
+            )
+        assert exc1.value.status_code == status.HTTP_409_CONFLICT
+        assert len(svc.list_requirements(user, target.id)) == 2
+
+        # 2. Existing mapped -> conflicting mapping => 409 + atomic rollback
+        with pytest.raises(HTTPException) as exc2:
+            svc.confirm_requirements(
+                user,
+                target.id,
+                RoleRequirementBulkConfirmRequest(
+                    requirements=[
+                        RoleRequirementConfirmItem(
+                            requirement_text="Another new item",
+                            requirement_type=RequirementType.OTHER,
+                            importance=RequirementImportance.UNSPECIFIED,
+                        ),
+                        RoleRequirementConfirmItem(
+                            requirement_text="Python proficiency",
+                            requirement_type=RequirementType.SKILL,
+                            importance=RequirementImportance.REQUIRED,
+                            skill_id=rs_skill.id,
+                        ),
+                    ]
+                ),
+            )
+        assert exc2.value.status_code == status.HTTP_409_CONFLICT
+        assert len(svc.list_requirements(user, target.id)) == 2
+
+        # 3. Existing requirement importance mismatch => 409 without mutation
+        with pytest.raises(HTTPException) as exc3:
+            svc.confirm_requirements(
+                user,
+                target.id,
+                RoleRequirementBulkConfirmRequest(
+                    requirements=[
+                        RoleRequirementConfirmItem(
+                            requirement_text="Python proficiency",
+                            requirement_type=RequirementType.SKILL,
+                            importance=RequirementImportance.PREFERRED,
+                            skill_id=py_skill.id,
+                        ),
+                    ]
+                ),
+            )
+        assert exc3.value.status_code == status.HTTP_409_CONFLICT
+        existing_py = [
+            r
+            for r in svc.list_requirements(user, target.id)
+            if r.requirement_text == "Python proficiency"
+        ][0]
+        assert existing_py.importance == RequirementImportance.REQUIRED
+
+        # 4. Multiple equivalent existing rows -> deterministically reuses oldest row
+        dup_a = RoleRequirement(
+            candidate_target_id=target.id,
+            skill_id=None,
+            requirement_text="Dup equivalent",
+            requirement_type=RequirementType.QUALIFICATION,
+            importance=RequirementImportance.REQUIRED,
+            source_type=RequirementSourceType.JOB_DESCRIPTION,
+        )
+        dup_b = RoleRequirement(
+            candidate_target_id=target.id,
+            skill_id=None,
+            requirement_text="  dup   equivalent ",
+            requirement_type=RequirementType.QUALIFICATION,
+            importance=RequirementImportance.REQUIRED,
+            source_type=RequirementSourceType.JOB_DESCRIPTION,
+        )
+        db.add(dup_a)
+        db.flush()
+        db.add(dup_b)
+        db.commit()
+        expected_oldest = sorted(
+            [dup_a, dup_b], key=lambda r: (r.created_at, str(r.id))
+        )[0]
+
+        res_eq = svc.confirm_requirements(
+            user,
+            target.id,
+            RoleRequirementBulkConfirmRequest(
+                requirements=[
+                    RoleRequirementConfirmItem(
+                        requirement_text="Dup equivalent",
+                        requirement_type=RequirementType.QUALIFICATION,
+                        importance=RequirementImportance.REQUIRED,
+                    )
+                ]
+            ),
+        )
+        assert res_eq.reused_count == 1
+        assert res_eq.created_count == 0
+        assert res_eq.requirements[0].id == expected_oldest.id
+
+        # 5. Multiple conflicting existing rows -> 409 without mutation
+        conf_a = RoleRequirement(
+            candidate_target_id=target.id,
+            skill_id=None,
+            requirement_text="Dup conflict",
+            requirement_type=RequirementType.SKILL,
+            importance=RequirementImportance.REQUIRED,
+            source_type=RequirementSourceType.JOB_DESCRIPTION,
+        )
+        conf_b = RoleRequirement(
+            candidate_target_id=target.id,
+            skill_id=py_skill.id,
+            requirement_text="dup conflict",
+            requirement_type=RequirementType.SKILL,
+            importance=RequirementImportance.REQUIRED,
+            source_type=RequirementSourceType.JOB_DESCRIPTION,
+        )
+        db.add_all([conf_a, conf_b])
+        db.commit()
+
+        with pytest.raises(HTTPException) as exc4:
+            svc.confirm_requirements(
+                user,
+                target.id,
+                RoleRequirementBulkConfirmRequest(
+                    requirements=[
+                        RoleRequirementConfirmItem(
+                            requirement_text="Dup conflict",
+                            requirement_type=RequirementType.SKILL,
+                            importance=RequirementImportance.REQUIRED,
+                        )
+                    ]
+                ),
+            )
+        assert exc4.value.status_code == status.HTTP_409_CONFLICT
+    finally:
+        db.close()
+        engine.dispose()
+
+
+@pytest.mark.postgres
+def test_postgres_concurrent_bulk_requirement_confirmation(
+    postgres_url: str,
+) -> None:
+    """
+    Verifies PostgreSQL CandidateTarget FOR UPDATE locking serializes concurrent
+    bulk confirmations for the same target without creating duplicate rows.
+    """
+    import threading
+
+    from sqlalchemy import select
+
+    from app.models.candidate_profile import CandidateProfile
+    from app.models.candidate_target import CandidateTarget
+    from app.models.skill import Skill
+    from app.models.user import User
+    from app.schemas.role_requirement import (
+        RoleRequirementBulkConfirmRequest,
+        RoleRequirementConfirmItem,
+    )
+    from tests.postgres_harness import PostgresSchemaHarness
+
+    harness = PostgresSchemaHarness(postgres_url, schema_prefix="test_req_conf_")
+    try:
+        session_factory = harness.setup(use_alembic=True)
+        with session_factory() as setup_db:
+            user = User(
+                email=f"pg_req_{uuid.uuid4().hex[:8]}@example.com",
+                hashed_password="pwd",
+                name="PG Req User",
+            )
+            setup_db.add(user)
+            setup_db.flush()
+            profile = CandidateProfile(user_id=user.id)
+            setup_db.add(profile)
+            setup_db.flush()
+            target = CandidateTarget(
+                candidate_profile_id=profile.id,
+                role_title="Backend Engineer",
+                is_active=True,
+            )
+            skill = Skill(canonical_name="Python", category="Language", aliases=[])
+            setup_db.add_all([target, skill])
+            setup_db.commit()
+            user_id, target_id, skill_id = user.id, target.id, skill.id
+
+        barrier = threading.Barrier(2)
+        errors: list[Exception] = []
+        lock = threading.Lock()
+
+        def worker() -> None:
+            with session_factory() as session:
+                u = session.get(User, user_id)
+                assert u is not None
+                svc = RoleRequirementService(session)
+                payload = RoleRequirementBulkConfirmRequest(
+                    requirements=[
+                        RoleRequirementConfirmItem(
+                            requirement_text="Python 3.11+",
+                            requirement_type=RequirementType.SKILL,
+                            importance=RequirementImportance.REQUIRED,
+                            skill_id=skill_id,
+                        )
+                    ]
+                )
+                barrier.wait(timeout=10)
+                try:
+                    svc.confirm_requirements(u, target_id, payload)
+                except Exception as exc:
+                    with lock:
+                        errors.append(exc)
+
+        t1 = threading.Thread(target=worker)
+        t2 = threading.Thread(target=worker)
+        t1.start()
+        t2.start()
+        t1.join(timeout=15)
+        t2.join(timeout=15)
+
+        assert errors == []
+        with session_factory() as verify_db:
+            rows = (
+                verify_db.execute(
+                    select(RoleRequirement).where(
+                        RoleRequirement.candidate_target_id == target_id
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(rows) == 1
+    finally:
+        harness.teardown()
