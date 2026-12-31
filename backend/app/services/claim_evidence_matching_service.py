@@ -1,5 +1,6 @@
 import re
 import uuid
+from dataclasses import dataclass
 
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
@@ -7,6 +8,7 @@ from sqlalchemy.orm import Session
 from app.models.candidate_claim import CandidateClaim, ClaimType
 from app.models.evidence_item import EvidenceItem, EvidenceType
 from app.models.evidence_source import EvidenceSource, EvidenceSourceStatus
+from app.models.skill import Skill
 from app.models.user import User
 from app.repositories.candidate_claim import CandidateClaimRepository
 from app.repositories.evidence_item import EvidenceItemRepository
@@ -113,6 +115,15 @@ MATCH_PRIORITY: dict[MatchingBasis, int] = {
 }
 
 
+@dataclass
+class EvidenceMatchingContext:
+    """Preloaded per-user evidence and skill catalog context for batched claim matching."""
+
+    sources: list[EvidenceSource]
+    items: list[EvidenceItem]
+    skill_catalog: list[Skill] | None = None
+
+
 class ClaimEvidenceMatchingService:
     """
     Dedicated deterministic read-only service for discovering potentially relevant
@@ -140,6 +151,21 @@ class ClaimEvidenceMatchingService:
         self.item_repo = EvidenceItemRepository(db)
         self.skill_repo = SkillRepository(db)
 
+    def build_user_context(
+        self, user: User, *, include_skill_catalog: bool = False
+    ) -> EvidenceMatchingContext:
+        """Load candidate evidence sources, items, and optionally the skill catalog once."""
+        sources = list(self.source_repo.list_by_user(user.id))
+        items = list(self.item_repo.list_by_user(user.id))
+        skill_catalog = (
+            list(self.skill_repo.list_all()) if include_skill_catalog else None
+        )
+        return EvidenceMatchingContext(
+            sources=sources,
+            items=items,
+            skill_catalog=skill_catalog,
+        )
+
     def find_evidence_matches(
         self, user: User, claim_id: uuid.UUID, limit: int = 20
     ) -> ClaimEvidenceMatchResponse:
@@ -149,6 +175,24 @@ class ClaimEvidenceMatchingService:
         """
         claim = self.claim_repo.get_by_id(claim_id)
         if not claim or claim.user_id != user.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Candidate claim not found.",
+            )
+        return self.find_evidence_matches_for_claim(user=user, claim=claim, limit=limit)
+
+    def find_evidence_matches_for_claim(
+        self,
+        user: User,
+        claim: CandidateClaim,
+        limit: int = 20,
+        *,
+        context: EvidenceMatchingContext | None = None,
+    ) -> ClaimEvidenceMatchResponse:
+        """
+        Evaluate an already-fetched, candidate-owned claim using optional preloaded context.
+        """
+        if claim.user_id != user.id:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Candidate claim not found.",
@@ -171,12 +215,15 @@ class ClaimEvidenceMatchingService:
             )
 
         # 2. Inspect candidate evidence sources and items
-        sources = list(self.source_repo.list_by_user(user.id))
+        if context is None:
+            context = self.build_user_context(user)
+
+        sources = context.sources
         sources_summary = {st.value: 0 for st in EvidenceSourceStatus}
         for s in sources:
             sources_summary[s.access_status.value] += 1
 
-        items = list(self.item_repo.list_by_user(user.id))
+        items = context.items
 
         available_sources = [
             s for s in sources if s.access_status == EvidenceSourceStatus.AVAILABLE
@@ -220,7 +267,14 @@ class ClaimEvidenceMatchingService:
         # 3. Deterministic matching per claim type against available items only
         raw_matches: list[EvidenceMatchItem] = []
         if claim.claim_type == ClaimType.SKILL:
-            raw_matches = self._match_skill_claim(claim, available_items, sources_by_id)
+            if context.skill_catalog is None:
+                context.skill_catalog = list(self.skill_repo.list_all())
+            raw_matches = self._match_skill_claim(
+                claim,
+                available_items,
+                sources_by_id,
+                skill_catalog=context.skill_catalog,
+            )
         elif claim.claim_type == ClaimType.PROJECT:
             raw_matches = self._match_project_claim(
                 claim, available_items, sources_by_id
@@ -291,9 +345,13 @@ class ClaimEvidenceMatchingService:
         claim: CandidateClaim,
         items: list[EvidenceItem],
         sources_by_id: dict[uuid.UUID, EvidenceSource],
+        *,
+        skill_catalog: list[Skill] | None = None,
     ) -> list[EvidenceMatchItem]:
         """Match SKILL claims using canonical skill names and registered aliases."""
-        target_skills = self._resolve_target_skills(claim.claim_text)
+        target_skills = self._resolve_target_skills(
+            claim.claim_text, skill_catalog=skill_catalog
+        )
         matches: list[EvidenceMatchItem] = []
 
         for item in items:
@@ -703,12 +761,18 @@ class ClaimEvidenceMatchingService:
     # Skill Resolution Helper
     # -------------------------------------------------------------------------
 
-    def _resolve_target_skills(self, claim_text: str) -> list[tuple[str, bool]]:
+    def _resolve_target_skills(
+        self, claim_text: str, *, skill_catalog: list[Skill] | None = None
+    ) -> list[tuple[str, bool]]:
         """
         Identify target skills and registered aliases referenced in claim text.
         Returns list of (term, is_canonical).
         """
-        catalog = list(self.skill_repo.list_all())
+        catalog = (
+            skill_catalog
+            if skill_catalog is not None
+            else list(self.skill_repo.list_all())
+        )
         norm_claim = normalize_skill_name(claim_text)
         terms: list[tuple[str, bool]] = []
         matched_canonical_names: set[str] = set()

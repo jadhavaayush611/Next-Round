@@ -1,4 +1,5 @@
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime
 
 from fastapi import HTTPException, status
@@ -34,6 +35,7 @@ from app.services.assessment_evidence_scope import get_current_assessment_item_i
 from app.services.claim_evidence_matching_service import (
     MATCH_PRIORITY,
     ClaimEvidenceMatchingService,
+    EvidenceMatchingContext,
 )
 from app.utils.skill_normalization import build_skill_pattern
 
@@ -95,7 +97,18 @@ class CandidateSkillCoverageService:
         ]
         current_item_ids = get_current_assessment_item_ids(self.db, all_evidence_items)
 
-        # 3. Evaluate coverage for all matching skills
+        # 3. Evaluate coverage for all matching skills using a shared matching context
+        has_linked_claims = any(
+            link.candidate_claim_id is not None
+            for cs in all_candidate_skills
+            for link in cs.evidence_links
+        )
+        matching_context = (
+            self.matching_service.build_user_context(user)
+            if has_linked_claims
+            else None
+        )
+
         evaluated_items: list[CandidateSkillCoverageItem] = []
         for cs in all_candidate_skills:
             item = self._evaluate_candidate_skill(
@@ -103,6 +116,7 @@ class CandidateSkillCoverageService:
                 candidate_skill=cs,
                 freshness_threshold_days=freshness_threshold_days,
                 current_item_ids=current_item_ids,
+                matching_context=matching_context,
             )
             status_summary[item.coverage_status.value] += 1
             evaluated_items.append(item)
@@ -117,6 +131,9 @@ class CandidateSkillCoverageService:
                 skill_id=skill_id,
                 limit=unassociated_claims_limit,
                 offset=unassociated_claims_offset,
+                preloaded_candidate_skills=(
+                    all_candidate_skills if skill_id is None else None
+                ),
             )
         )
 
@@ -163,6 +180,7 @@ class CandidateSkillCoverageService:
         candidate_skill: CandidateSkill,
         freshness_threshold_days: int | None,
         current_item_ids: set[uuid.UUID] | None = None,
+        matching_context: EvidenceMatchingContext | None = None,
     ) -> CandidateSkillCoverageItem:
         """
         Deterministically evaluate coverage for a single CandidateSkill record.
@@ -229,8 +247,12 @@ class CandidateSkillCoverageService:
                     )
 
                 # Query Phase 3.11 claim-to-evidence matching service (reused without duplication)
-                match_resp = self.matching_service.find_evidence_matches(
-                    user=user, claim_id=claim.id
+                if matching_context is None:
+                    matching_context = self.matching_service.build_user_context(user)
+                match_resp = self.matching_service.find_evidence_matches_for_claim(
+                    user=user,
+                    claim=claim,
+                    context=matching_context,
                 )
                 raw_potential_matches.extend(match_resp.matches)
 
@@ -741,6 +763,7 @@ class CandidateSkillCoverageService:
         skill_id: uuid.UUID | None,
         limit: int,
         offset: int,
+        preloaded_candidate_skills: Sequence[CandidateSkill] | None = None,
     ) -> tuple[list[UnassociatedSkillClaimDetail], int]:
         """
         Retrieve candidate claims classified as SKILL that are NOT associated with any CandidateSkill.
@@ -752,7 +775,11 @@ class CandidateSkillCoverageService:
         )
 
         # Collect claim IDs already associated with ANY candidate skill for this candidate
-        user_candidate_skills = self.candidate_skill_repo.list_by_user(user.id)
+        user_candidate_skills = (
+            preloaded_candidate_skills
+            if preloaded_candidate_skills is not None
+            else self.candidate_skill_repo.list_by_user(user.id)
+        )
         associated_claim_ids = {
             link.candidate_claim_id
             for cs in user_candidate_skills

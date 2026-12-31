@@ -1,6 +1,6 @@
 import enum
 import uuid
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 
@@ -836,20 +836,30 @@ class StudyPlanService:
         if weekly_study_minutes is not None and weekly_study_minutes <= 0:
             raise StudyPlanValidationError("weekly_study_minutes must be positive.")
 
-    def _validate_active_topic(self, topic_id: uuid.UUID) -> None:
-        found = self.db.execute(
-            select(Topic.id)
-            .join(Subject, Subject.id == Topic.subject_id)
-            .where(
-                Topic.id == topic_id,
-                Topic.is_active.is_(True),
-                Subject.is_active.is_(True),
+    def _validate_active_topics(self, topic_ids: Collection[uuid.UUID]) -> None:
+        unique_ids = list(dict.fromkeys(topic_ids))
+        if not unique_ids:
+            return
+        found_ids = set(
+            self.db.execute(
+                select(Topic.id)
+                .join(Subject, Subject.id == Topic.subject_id)
+                .where(
+                    Topic.id.in_(unique_ids),
+                    Topic.is_active.is_(True),
+                    Subject.is_active.is_(True),
+                )
             )
-        ).scalar_one_or_none()
-        if found is None:
+            .scalars()
+            .all()
+        )
+        if len(found_ids) != len(unique_ids):
             raise StudyPlanTopicCatalogNotFoundError(
                 "Topic not found or inactive in taxonomy."
             )
+
+    def _validate_active_topic(self, topic_id: uuid.UUID) -> None:
+        self._validate_active_topics([topic_id])
 
     @staticmethod
     def _is_duplicate_plan_topic_conflict(exc: IntegrityError) -> bool:

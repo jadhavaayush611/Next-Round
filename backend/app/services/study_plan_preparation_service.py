@@ -543,11 +543,11 @@ class StudyPlanPreparationService:
             )
 
         # Validate active topics & filter eligible catalog items in a batch
+        self.study_plan_service._validate_active_topics(topic_order)
         all_sm_ids: list[uuid.UUID] = []
         all_er_ids: list[uuid.UUID] = []
         all_pi_ids: list[uuid.UUID] = []
         for tid in topic_order:
-            self.study_plan_service._validate_active_topic(tid)
             for act in raw_activities_by_topic[tid]:
                 if act.activity_type == PlannedActivityType.STUDY_MATERIAL:
                     all_sm_ids.append(act.activity_reference_id)

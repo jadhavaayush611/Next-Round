@@ -3,8 +3,12 @@ from collections.abc import Collection, Sequence
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm.interfaces import ORMOption
 
+from app.models.candidate_claim import CandidateClaim
 from app.models.candidate_skill import CandidateSkill, CandidateSkillEvidence
+from app.models.evidence_item import EvidenceItem
+from app.models.evidence_source import EvidenceSource
 from app.repositories.base import BaseRepository
 
 
@@ -14,14 +18,26 @@ class CandidateSkillRepository(BaseRepository[CandidateSkill]):
     def __init__(self, db: Session):
         super().__init__(CandidateSkill, db)
 
+    def _eager_options(self) -> tuple[ORMOption, ...]:
+        return (
+            selectinload(self.model.skill),
+            selectinload(self.model.evidence_links)
+            .selectinload(CandidateSkillEvidence.candidate_claim)
+            .selectinload(CandidateClaim.verification_results),
+            selectinload(self.model.evidence_links)
+            .selectinload(CandidateSkillEvidence.evidence_item)
+            .selectinload(EvidenceItem.verification_results),
+            selectinload(self.model.evidence_links)
+            .selectinload(CandidateSkillEvidence.evidence_item)
+            .selectinload(EvidenceItem.evidence_source)
+            .selectinload(EvidenceSource.verification_results),
+        )
+
     def get_by_id(self, candidate_skill_id: uuid.UUID) -> CandidateSkill | None:
         """Fetch candidate skill by primary key with skill and evidence links eagerly loaded."""
         stmt = (
             select(self.model)
-            .options(
-                selectinload(self.model.skill),
-                selectinload(self.model.evidence_links),
-            )
+            .options(*self._eager_options())
             .where(self.model.id == candidate_skill_id)
         )
         return self.db.execute(stmt).scalar_one_or_none()
@@ -32,10 +48,7 @@ class CandidateSkillRepository(BaseRepository[CandidateSkill]):
         """Fetch candidate skill by candidate user ID and canonical skill ID."""
         stmt = (
             select(self.model)
-            .options(
-                selectinload(self.model.skill),
-                selectinload(self.model.evidence_links),
-            )
+            .options(*self._eager_options())
             .where(
                 self.model.user_id == user_id,
                 self.model.skill_id == skill_id,
@@ -52,10 +65,7 @@ class CandidateSkillRepository(BaseRepository[CandidateSkill]):
             return []
         stmt = (
             select(self.model)
-            .options(
-                selectinload(self.model.skill),
-                selectinload(self.model.evidence_links),
-            )
+            .options(*self._eager_options())
             .where(
                 self.model.user_id == user_id,
                 self.model.skill_id.in_(unique_ids),
@@ -69,10 +79,7 @@ class CandidateSkillRepository(BaseRepository[CandidateSkill]):
         """List all skill associations for a user, ordered by created_at desc."""
         stmt = (
             select(self.model)
-            .options(
-                selectinload(self.model.skill),
-                selectinload(self.model.evidence_links),
-            )
+            .options(*self._eager_options())
             .where(self.model.user_id == user_id)
         )
         if skill_id is not None:

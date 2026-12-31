@@ -99,7 +99,7 @@ class AssessmentCatalogService:
         Excludes drafts and deprecated definitions entirely.
         Returns candidate-safe catalog summary representations.
         """
-        records, total = self.definition_repo.list_latest_published(
+        records, total = self.definition_repo.list_latest_published_with_task_counts(
             assessment_type=assessment_type,
             difficulty=difficulty,
             skill_id=skill_id,
@@ -118,11 +118,11 @@ class AssessmentCatalogService:
                 assessment_type=d.assessment_type,
                 difficulty=d.difficulty,
                 duration_minutes=d.duration_minutes,
-                task_count=len(d.tasks),
+                task_count=task_count,
                 created_at=d.created_at,
                 updated_at=d.updated_at,
             )
-            for d in records
+            for d, task_count in records
         ]
         return items, total
 
