@@ -1,5 +1,7 @@
 import uuid
-from typing import Any
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
 
 from fastapi import HTTPException, status
 from sqlalchemy.exc import IntegrityError
@@ -28,6 +30,14 @@ class AmbiguousSkillError(Exception):
     """Raised when resolving a skill query that matches multiple conflicting skills."""
 
     pass
+
+
+@dataclass(frozen=True)
+class SkillBatchResolution:
+    """Result of non-throwing batch skill resolution."""
+
+    status: Literal["MATCHED", "UNMAPPED", "AMBIGUOUS"]
+    skill: SkillResponse | None = None
 
 
 class SkillService:
@@ -114,6 +124,45 @@ class SkillService:
             return None
         return SkillResponse.model_validate(skill)
 
+    @staticmethod
+    def _resolve_from_matches(
+        query: str,
+        canonical_match: SkillResponse | None,
+        alias_matches: Sequence[SkillResponse],
+        *,
+        raise_on_ambiguous: bool,
+    ) -> SkillBatchResolution:
+        """Shared deterministic skill resolution and ambiguity detection."""
+        # Collision detection: canonical vs alias
+        if canonical_match and alias_matches:
+            for a_match in alias_matches:
+                if a_match.id != canonical_match.id:
+                    if raise_on_ambiguous:
+                        raise AmbiguousSkillError(
+                            f"Ambiguous skill identifier '{query}': matches canonical skill "
+                            f"'{canonical_match.canonical_name}' and alias of '{a_match.canonical_name}'."
+                        )
+                    return SkillBatchResolution(status="AMBIGUOUS", skill=None)
+
+        # Ambiguity detection: multiple alias matches for distinct skills
+        if not canonical_match and len(alias_matches) > 1:
+            distinct_ids = {s.id for s in alias_matches}
+            if len(distinct_ids) > 1:
+                if raise_on_ambiguous:
+                    names = sorted([s.canonical_name for s in alias_matches])
+                    raise AmbiguousSkillError(
+                        f"Ambiguous skill query '{query}': matches multiple skills: {', '.join(names)}."
+                    )
+                return SkillBatchResolution(status="AMBIGUOUS", skill=None)
+
+        if canonical_match:
+            return SkillBatchResolution(status="MATCHED", skill=canonical_match)
+
+        if alias_matches:
+            return SkillBatchResolution(status="MATCHED", skill=alias_matches[0])
+
+        return SkillBatchResolution(status="UNMAPPED", skill=None)
+
     def resolve_skill(self, query: str) -> SkillResponse | None:
         """
         Deterministically resolve a raw user, resume, or requirement skill mention
@@ -131,34 +180,59 @@ class SkillService:
         if not norm:
             return None
 
-        canonical_match = self.skill_repo.get_by_canonical_name(query)
-        alias_matches = self.skill_repo.find_by_alias(query)
+        canonical_row = self.skill_repo.get_by_canonical_name(query)
+        alias_rows = self.skill_repo.find_by_alias(query)
 
-        # Collision detection: canonical vs alias
-        if canonical_match and alias_matches:
-            for a_match in alias_matches:
-                if a_match.id != canonical_match.id:
-                    raise AmbiguousSkillError(
-                        f"Ambiguous skill identifier '{query}': matches canonical skill "
-                        f"'{canonical_match.canonical_name}' and alias of '{a_match.canonical_name}'."
-                    )
+        canonical_match = (
+            SkillResponse.model_validate(canonical_row) if canonical_row else None
+        )
+        alias_matches = [SkillResponse.model_validate(row) for row in alias_rows]
 
-        # Ambiguity detection: multiple alias matches for distinct skills
-        if not canonical_match and len(alias_matches) > 1:
-            distinct_ids = {s.id for s in alias_matches}
-            if len(distinct_ids) > 1:
-                names = sorted([s.canonical_name for s in alias_matches])
-                raise AmbiguousSkillError(
-                    f"Ambiguous skill query '{query}': matches multiple skills: {', '.join(names)}."
-                )
+        return self._resolve_from_matches(
+            query,
+            canonical_match,
+            alias_matches,
+            raise_on_ambiguous=True,
+        ).skill
 
-        if canonical_match:
-            return SkillResponse.model_validate(canonical_match)
+    def resolve_skills_batch(
+        self, queries: Iterable[str]
+    ) -> dict[str, SkillBatchResolution]:
+        """
+        Batch-resolve skill queries in a single catalog query using the same
+        deterministic matching and ambiguity invariants as `resolve_skill()`.
 
-        if alias_matches:
-            return SkillResponse.model_validate(alias_matches[0])
+        Returns a dict keyed by `normalize_skill_name(query)`.
+        """
+        normalized_queries: dict[str, str] = {}
+        for query in queries:
+            norm = normalize_skill_name(query)
+            if norm and norm not in normalized_queries:
+                normalized_queries[norm] = query
 
-        return None
+        if not normalized_queries:
+            return {}
+
+        canonical_index: dict[str, SkillResponse] = {}
+        alias_index: dict[str, list[SkillResponse]] = {}
+        for skill in self.list_skills():
+            norm_name = normalize_skill_name(skill.canonical_name)
+            if norm_name:
+                canonical_index[norm_name] = skill
+            for alias in skill.aliases or []:
+                norm_alias = normalize_skill_name(alias)
+                if norm_alias:
+                    alias_index.setdefault(norm_alias, []).append(skill)
+
+        results: dict[str, SkillBatchResolution] = {}
+        for norm, original_query in normalized_queries.items():
+            results[norm] = self._resolve_from_matches(
+                original_query,
+                canonical_index.get(norm),
+                alias_index.get(norm, []),
+                raise_on_ambiguous=False,
+            )
+        return results
 
     def list_skills(self, category: str | None = None) -> list[SkillResponse]:
         """List all canonical skills, optionally filtered by category."""

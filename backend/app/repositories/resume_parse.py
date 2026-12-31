@@ -2,8 +2,9 @@ import uuid
 from collections.abc import Sequence
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
+from app.models.resume import Resume
 from app.models.resume_parse import ParseStatus, ResumeParse
 from app.repositories.base import BaseRepository
 
@@ -21,6 +22,18 @@ class ResumeParseRepository(BaseRepository[ResumeParse]):
     def get_by_id(self, parse_id: uuid.UUID) -> ResumeParse | None:
         """Fetch a parse record by its primary key ID."""
         return self.get(parse_id)
+
+    def get_owned_by_id(
+        self, parse_id: uuid.UUID, user_id: uuid.UUID
+    ) -> ResumeParse | None:
+        """Fetch a parse record by ID only if its parent Resume belongs to user_id."""
+        query = (
+            select(self.model)
+            .join(Resume, Resume.id == self.model.resume_id)
+            .options(joinedload(self.model.resume))
+            .where(self.model.id == parse_id, Resume.user_id == user_id)
+        )
+        return self.db.execute(query).scalar_one_or_none()
 
     def get_successful_snapshot(
         self,

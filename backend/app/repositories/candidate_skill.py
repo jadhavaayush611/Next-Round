@@ -1,5 +1,5 @@
 import uuid
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
@@ -42,6 +42,26 @@ class CandidateSkillRepository(BaseRepository[CandidateSkill]):
             )
         )
         return self.db.execute(stmt).scalar_one_or_none()
+
+    def get_by_user_and_skill_ids(
+        self, user_id: uuid.UUID, skill_ids: Collection[uuid.UUID]
+    ) -> Sequence[CandidateSkill]:
+        """Batch-fetch candidate skills for user_id matching any skill_id in skill_ids."""
+        unique_ids = list(dict.fromkeys(skill_ids))
+        if not unique_ids:
+            return []
+        stmt = (
+            select(self.model)
+            .options(
+                selectinload(self.model.skill),
+                selectinload(self.model.evidence_links),
+            )
+            .where(
+                self.model.user_id == user_id,
+                self.model.skill_id.in_(unique_ids),
+            )
+        )
+        return self.db.execute(stmt).scalars().all()
 
     def list_by_user(
         self, user_id: uuid.UUID, skill_id: uuid.UUID | None = None

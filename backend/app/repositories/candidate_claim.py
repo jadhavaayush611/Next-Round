@@ -41,3 +41,17 @@ class CandidateClaimRepository(BaseRepository[CandidateClaim]):
             .order_by(self.model.created_at.desc())
         )
         return self.db.execute(query).scalars().all()
+
+    def list_by_user_and_parse(
+        self, user_id: uuid.UUID, parse_id: uuid.UUID
+    ) -> Sequence[CandidateClaim]:
+        """List all claims owned by user_id tied to a specific ResumeParse snapshot."""
+        query = (
+            select(self.model)
+            .where(
+                self.model.user_id == user_id,
+                self.model.resume_parse_id == parse_id,
+            )
+            .order_by(self.model.created_at.asc(), self.model.id.asc())
+        )
+        return self.db.execute(query).scalars().all()
