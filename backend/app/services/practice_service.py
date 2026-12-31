@@ -20,13 +20,7 @@ from app.models.practice import (
     PracticeSessionItem,
     PracticeSessionStatus,
 )
-from app.models.taxonomy import (
-    DisciplineSubject,
-    EngineeringDiscipline,
-    LearningObjective,
-    Subject,
-    Topic,
-)
+from app.models.taxonomy import DisciplineSubject
 from app.repositories.practice import (
     PracticeAttemptRepository,
     PracticeEvaluationRepository,
@@ -45,6 +39,7 @@ from app.services.evaluators.contracts import (
 from app.services.evaluators.mcq import evaluate_mcq_practice
 from app.services.evaluators.numerical import evaluate_numerical_practice
 from app.services.evaluators.self_assessed import evaluate_self_assessed_practice
+from app.utils.taxonomy_validation import validate_taxonomy_filters
 
 MAX_SESSION_ITEMS = 50
 MAX_PRACTICE_SUBMISSION_BYTES = 16 * 1024  # 16 KB
@@ -62,6 +57,10 @@ class PracticeServiceError(Exception):
 
 class PracticeItemNotFoundError(PracticeServiceError):
     """Raised when a practice item is missing, unpublished, or on inactive taxonomy."""
+
+
+class PracticeTaxonomyNotFoundError(PracticeServiceError):
+    """Raised when a referenced taxonomy or skill filter entity is missing or inactive."""
 
 
 class PracticeTaxonomyError(PracticeServiceError):
@@ -224,6 +223,7 @@ class PracticeService:
         subject_id: uuid.UUID | None = None,
         topic_id: uuid.UUID | None = None,
         learning_objective_id: uuid.UUID | None = None,
+        skill_id: uuid.UUID | None = None,
         question_type: PracticeQuestionType | None = None,
         difficulty: LearningDifficulty | None = None,
         limit: int = 20,
@@ -235,12 +235,14 @@ class PracticeService:
             subject_id=subject_id,
             topic_id=topic_id,
             learning_objective_id=learning_objective_id,
+            skill_id=skill_id,
         )
         items, total = self.item_repo.list_eligible_published_paginated(
             discipline_id=discipline_id,
             subject_id=subject_id,
             topic_id=topic_id,
             learning_objective_id=learning_objective_id,
+            skill_id=skill_id,
             question_type=question_type,
             difficulty=difficulty,
             limit=limit,
@@ -290,6 +292,7 @@ class PracticeService:
             subject_id=subject_id,
             topic_id=topic_id,
             learning_objective_id=learning_objective_id,
+            skill_id=skill_id,
         )
 
         selected_items: list[PracticeItem]
@@ -702,93 +705,18 @@ class PracticeService:
         subject_id: uuid.UUID | None,
         topic_id: uuid.UUID | None,
         learning_objective_id: uuid.UUID | None,
+        skill_id: uuid.UUID | None = None,
     ) -> None:
-        if discipline_id is not None:
-            disc = self.db.get(EngineeringDiscipline, discipline_id)
-            if disc is None or not disc.is_active:
-                raise PracticeTaxonomyError(
-                    f"Active discipline '{discipline_id}' was not found."
-                )
-
-        if subject_id is not None:
-            subj = self.db.get(Subject, subject_id)
-            if subj is None or not subj.is_active:
-                raise PracticeTaxonomyError(
-                    f"Active subject '{subject_id}' was not found."
-                )
-            if discipline_id is not None:
-                link = self.db.execute(
-                    select(DisciplineSubject).where(
-                        DisciplineSubject.discipline_id == discipline_id,
-                        DisciplineSubject.subject_id == subject_id,
-                    )
-                ).scalar_one_or_none()
-                if link is None:
-                    raise PracticeTaxonomyError(
-                        f"Subject '{subject_id}' does not belong to discipline '{discipline_id}'."
-                    )
-
-        topic: Topic | None = None
-        if topic_id is not None:
-            topic = self.db.get(Topic, topic_id)
-            if topic is None or not topic.is_active:
-                raise PracticeTaxonomyError(f"Active topic '{topic_id}' was not found.")
-            topic_subj = self.db.get(Subject, topic.subject_id)
-            if topic_subj is None or not topic_subj.is_active:
-                raise PracticeTaxonomyError(
-                    f"Topic '{topic_id}' belongs to an inactive subject."
-                )
-            if subject_id is not None and topic.subject_id != subject_id:
-                raise PracticeTaxonomyError(
-                    f"Topic '{topic_id}' does not belong to subject '{subject_id}'."
-                )
-            if discipline_id is not None and subject_id is None:
-                link = self.db.execute(
-                    select(DisciplineSubject).where(
-                        DisciplineSubject.discipline_id == discipline_id,
-                        DisciplineSubject.subject_id == topic.subject_id,
-                    )
-                ).scalar_one_or_none()
-                if link is None:
-                    raise PracticeTaxonomyError(
-                        f"Topic '{topic_id}' does not belong to discipline '{discipline_id}'."
-                    )
-
-        if learning_objective_id is not None:
-            lo = self.db.get(LearningObjective, learning_objective_id)
-            if lo is None or not lo.is_active:
-                raise PracticeTaxonomyError(
-                    f"Active learning objective '{learning_objective_id}' was not found."
-                )
-            if topic_id is not None and lo.topic_id != topic_id:
-                raise PracticeTaxonomyError(
-                    f"Learning objective '{learning_objective_id}' does not belong to topic '{topic_id}'."
-                )
-            lo_topic = self.db.get(Topic, lo.topic_id)
-            if lo_topic is None or not lo_topic.is_active:
-                raise PracticeTaxonomyError(
-                    f"Learning objective '{learning_objective_id}' belongs to an inactive topic."
-                )
-            lo_subj = self.db.get(Subject, lo_topic.subject_id)
-            if lo_subj is None or not lo_subj.is_active:
-                raise PracticeTaxonomyError(
-                    f"Learning objective '{learning_objective_id}' belongs to an inactive subject."
-                )
-            if subject_id is not None and lo_topic.subject_id != subject_id:
-                raise PracticeTaxonomyError(
-                    f"Learning objective '{learning_objective_id}' does not belong to subject '{subject_id}'."
-                )
-            if discipline_id is not None:
-                link = self.db.execute(
-                    select(DisciplineSubject).where(
-                        DisciplineSubject.discipline_id == discipline_id,
-                        DisciplineSubject.subject_id == lo_topic.subject_id,
-                    )
-                ).scalar_one_or_none()
-                if link is None:
-                    raise PracticeTaxonomyError(
-                        f"Learning objective '{learning_objective_id}' does not belong to discipline '{discipline_id}'."
-                    )
+        validate_taxonomy_filters(
+            self.db,
+            discipline_id=discipline_id,
+            subject_id=subject_id,
+            topic_id=topic_id,
+            learning_objective_id=learning_objective_id,
+            skill_id=skill_id,
+            not_found_exc=PracticeTaxonomyNotFoundError,
+            validation_exc=PracticeTaxonomyError,
+        )
 
     def _validate_items_against_context(
         self,

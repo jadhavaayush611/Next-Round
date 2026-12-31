@@ -17,6 +17,7 @@ from app.models.evaluation import CriterionEvaluation, EvaluationRun, TaskEvalua
 from app.models.evidence_item import EvidenceItem
 from app.models.learning_content import ContentStatus, LearningDifficulty
 from app.models.practice import PracticeItem, PracticeQuestionType
+from app.models.skill import Skill
 from app.models.task_submission import TaskSubmission
 from app.models.taxonomy import (
     DisciplineSubject,
@@ -24,9 +25,14 @@ from app.models.taxonomy import (
     LearningObjective,
     Subject,
     Topic,
+    TopicSkill,
 )
 from app.models.user import User
 from app.models.verification_result import VerificationResult
+from app.services.practice_service import (
+    PracticeService,
+    PracticeTaxonomyNotFoundError,
+)
 from main import app
 
 
@@ -634,3 +640,233 @@ def test_practice_openapi_schema_candidate_safe(
     schemas = spec["components"]["schemas"]
     assert "evaluator_config" not in schemas["PracticeItemResponse"]["properties"]
     assert "user_id" not in schemas["PracticeSessionResponse"]["properties"]
+
+
+def test_practice_discovery_skill_composable_filters_and_pagination(
+    api_env: tuple[TestClient, Session],
+) -> None:
+    client, db = api_env
+    _, headers = _create_user_with_headers(client, db, prefix="prac_filter")
+    cat = _seed_practice_catalog(db)
+    disc: EngineeringDiscipline = cat["disc"]  # type: ignore[assignment]
+    subj: Subject = cat["subj"]  # type: ignore[assignment]
+    topic: Topic = cat["topic"]  # type: ignore[assignment]
+    lo: LearningObjective = cat["lo"]  # type: ignore[assignment]
+    mcq_v2: PracticeItem = cat["mcq_v2"]  # type: ignore[assignment]
+
+    # Add a second topic/item under a different skill to verify skill isolation
+    other_topic = Topic(
+        subject_id=subj.id,
+        identifier="os-threads",
+        name="Threads",
+        description="Threads topic",
+        order_index=2,
+        is_active=True,
+    )
+    db.add(other_topic)
+    db.flush()
+
+    other_item = PracticeItem(
+        identifier="os-threads-q1",
+        version=1,
+        status=ContentStatus.PUBLISHED,
+        topic_id=other_topic.id,
+        question_type=PracticeQuestionType.MCQ,
+        title="Threads Q1",
+        prompt_markdown="What is a thread?",
+        difficulty=LearningDifficulty.BEGINNER,
+        candidate_payload={"options": [{"id": "a", "text": "LWP"}]},
+        evaluator_config={"correct_option_ids": ["a"]},
+        content_hash=hashlib.sha256(b"threads-q1").hexdigest(),
+    )
+    skill_mem = Skill(
+        canonical_name="Virtual Memory",
+        category="Systems",
+        aliases=[],
+    )
+    skill_conc = Skill(
+        canonical_name="Concurrency",
+        category="Systems",
+        aliases=[],
+    )
+    db.add_all([other_item, skill_mem, skill_conc])
+    db.flush()
+
+    db.add(TopicSkill(topic_id=topic.id, skill_id=skill_mem.id))
+    db.add(TopicSkill(topic_id=other_topic.id, skill_id=skill_conc.id))
+    db.commit()
+
+    # Skill filter alone returns all 3 published items in `topic`
+    r_skill = client.get(
+        f"/api/v1/practice/items?skill_id={skill_mem.id}",
+        headers=headers,
+    )
+    assert r_skill.status_code == status.HTTP_200_OK, r_skill.text
+    assert r_skill.headers.get("X-Total-Count") == "3"
+    assert r_skill.json()["total"] == 3
+    assert [i["id"] for i in r_skill.json()["items"]] == sorted(
+        [i["id"] for i in r_skill.json()["items"]],
+        key=lambda item_id: next(
+            it["identifier"] for it in r_skill.json()["items"] if it["id"] == item_id
+        ),
+    )
+
+    # Pagination across skill-filtered items
+    page1 = client.get(
+        f"/api/v1/practice/items?skill_id={skill_mem.id}&limit=2&offset=0",
+        headers=headers,
+    )
+    page2 = client.get(
+        f"/api/v1/practice/items?skill_id={skill_mem.id}&limit=2&offset=2",
+        headers=headers,
+    )
+    assert page1.status_code == status.HTTP_200_OK
+    assert page2.status_code == status.HTTP_200_OK
+    assert page1.headers.get("X-Total-Count") == "3"
+    assert page2.headers.get("X-Total-Count") == "3"
+    assert len(page1.json()["items"]) == 2
+    assert len(page2.json()["items"]) == 1
+    p1_ids = {i["id"] for i in page1.json()["items"]}
+    p2_ids = {i["id"] for i in page2.json()["items"]}
+    assert p1_ids.isdisjoint(p2_ids)
+
+    # Composable filters: discipline + subject + topic + lo + skill + question_type + difficulty
+    r_combo = client.get(
+        "/api/v1/practice/items",
+        params={
+            "discipline_id": str(disc.id),
+            "subject_id": str(subj.id),
+            "topic_id": str(topic.id),
+            "learning_objective_id": str(lo.id),
+            "skill_id": str(skill_mem.id),
+            "question_type": "MCQ",
+            "difficulty": "INTERMEDIATE",
+        },
+        headers=headers,
+    )
+    assert r_combo.status_code == status.HTTP_200_OK
+    assert r_combo.json()["total"] == 1
+    assert r_combo.json()["items"][0]["id"] == str(mcq_v2.id)
+
+    # Service-level session initialization with skill_id pins only matching skill items
+    user = db.execute(select(User).where(User.email.like("prac_filter%"))).scalar_one()
+    sess_view = PracticeService(db).initialize_session(
+        user.id,
+        skill_id=skill_mem.id,
+        question_type=PracticeQuestionType.MCQ,
+        limit=5,
+    )
+    assert [si.item.id for si in sess_view.items] == [mcq_v2.id]
+
+
+def test_practice_discovery_and_session_404_422_taxonomy_alignment(
+    api_env: tuple[TestClient, Session],
+) -> None:
+    client, db = api_env
+    _, headers = _create_user_with_headers(client, db, prefix="prac_tax")
+    cat = _seed_practice_catalog(db)
+    subj: Subject = cat["subj"]  # type: ignore[assignment]
+    topic: Topic = cat["topic"]  # type: ignore[assignment]
+    lo: LearningObjective = cat["lo"]  # type: ignore[assignment]
+
+    # Create unrelated discipline, subject, topic, and inactive entities
+    other_disc = EngineeringDiscipline(
+        identifier="ee",
+        name="Electrical",
+        description="EE discipline",
+        is_active=True,
+    )
+    other_subj = Subject(
+        identifier="signals",
+        name="Signals",
+        description="Signals subject",
+        is_active=True,
+    )
+    inactive_disc = EngineeringDiscipline(
+        identifier="old-disc",
+        name="Old Disc",
+        description="Inactive discipline",
+        is_active=False,
+    )
+    db.add_all([other_disc, other_subj, inactive_disc])
+    db.flush()
+    db.add(
+        DisciplineSubject(
+            discipline_id=other_disc.id,
+            subject_id=other_subj.id,
+            is_core=True,
+            order_index=1,
+        )
+    )
+    other_topic = Topic(
+        subject_id=other_subj.id,
+        identifier="fft",
+        name="FFT",
+        description="FFT topic",
+        order_index=1,
+        is_active=True,
+    )
+    db.add(other_topic)
+    db.commit()
+
+    unknown_id = str(uuid.uuid4())
+
+    # Unknown / inactive taxonomy or skill IDs -> 404 on GET /items and POST /sessions (where supported)
+    for param, value in (
+        ("discipline_id", unknown_id),
+        ("discipline_id", str(inactive_disc.id)),
+        ("subject_id", unknown_id),
+        ("topic_id", unknown_id),
+        ("learning_objective_id", unknown_id),
+        ("skill_id", unknown_id),
+    ):
+        r_get = client.get(f"/api/v1/practice/items?{param}={value}", headers=headers)
+        assert r_get.status_code == status.HTTP_404_NOT_FOUND, (param, r_get.text)
+
+        if param != "skill_id":
+            r_post = client.post(
+                "/api/v1/practice/sessions",
+                json={param: value, "limit": 5},
+                headers=headers,
+            )
+            assert r_post.status_code == status.HTTP_404_NOT_FOUND, (param, r_post.text)
+
+    # Service-level unknown skill_id raises PracticeTaxonomyNotFoundError
+    user = db.execute(select(User).where(User.email.like("prac_tax%"))).scalar_one()
+    with pytest.raises(PracticeTaxonomyNotFoundError):
+        PracticeService(db).initialize_session(user.id, skill_id=uuid.uuid4())
+
+    # Incompatible hierarchy combinations -> 422 on both GET /items and POST /sessions
+    incompatible_cases = [
+        {"discipline_id": str(other_disc.id), "subject_id": str(subj.id)},
+        {"subject_id": str(other_subj.id), "topic_id": str(topic.id)},
+        {"discipline_id": str(other_disc.id), "topic_id": str(topic.id)},
+        {
+            "topic_id": str(other_topic.id),
+            "learning_objective_id": str(lo.id),
+        },
+        {
+            "subject_id": str(other_subj.id),
+            "learning_objective_id": str(lo.id),
+        },
+        {
+            "discipline_id": str(other_disc.id),
+            "learning_objective_id": str(lo.id),
+        },
+    ]
+    for params in incompatible_cases:
+        r_get = client.get("/api/v1/practice/items", params=params, headers=headers)
+        assert r_get.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT, (
+            params,
+            r_get.text,
+        )
+
+        r_post = client.post(
+            "/api/v1/practice/sessions",
+            json={**params, "limit": 5},
+            headers=headers,
+        )
+        assert r_post.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT, (
+            params,
+            r_post.text,
+        )

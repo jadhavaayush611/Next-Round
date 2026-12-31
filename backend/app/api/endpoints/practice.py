@@ -29,6 +29,7 @@ from app.services.practice_service import (
     PracticeSessionStateError,
     PracticeSubmissionValidationError,
     PracticeTaxonomyError,
+    PracticeTaxonomyNotFoundError,
 )
 
 router = APIRouter()
@@ -41,6 +42,7 @@ def _map_practice_error(err: PracticeServiceError) -> HTTPException:
             PracticeItemNotFoundError,
             PracticeSessionNotFoundError,
             PracticeItemNotPinnedError,
+            PracticeTaxonomyNotFoundError,
         ),
     ):
         return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(err))
@@ -79,6 +81,7 @@ def list_practice_items(
     subject_id: uuid.UUID | None = Query(default=None),
     topic_id: uuid.UUID | None = Query(default=None),
     learning_objective_id: uuid.UUID | None = Query(default=None),
+    skill_id: uuid.UUID | None = Query(default=None),
     question_type: PracticeQuestionType | None = Query(default=None),
     difficulty: LearningDifficulty | None = Query(default=None),
     limit: int = Query(default=20, ge=1, le=100),
@@ -93,6 +96,7 @@ def list_practice_items(
             subject_id=subject_id,
             topic_id=topic_id,
             learning_objective_id=learning_objective_id,
+            skill_id=skill_id,
             question_type=question_type,
             difficulty=difficulty,
             limit=limit,
