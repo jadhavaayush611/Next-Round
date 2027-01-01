@@ -2,7 +2,7 @@ import uuid
 from collections.abc import Sequence
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import ColumnElement, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.models.taxonomy import (
@@ -41,17 +41,39 @@ class EngineeringDisciplineRepository(BaseRepository[EngineeringDiscipline]):
         if offset < 0:
             raise ValueError("offset must be non-negative.")
 
-    def _list_stmt(self, *, include_inactive: bool = False) -> Any:
-        stmt = select(self.model).order_by(self.model.name.asc(), self.model.id.asc())
+    def _list_stmt(
+        self, *, include_inactive: bool = False, search: str | None = None
+    ) -> Any:
+        clauses: list[ColumnElement[bool]] = []
         if not include_inactive:
-            stmt = stmt.where(self.model.is_active.is_(True))
-        return stmt
+            clauses.append(EngineeringDiscipline.is_active.is_(True))
+        if search:
+            stripped = search.strip()
+            if stripped:
+                pattern = f"%{stripped}%"
+                clauses.append(
+                    or_(
+                        EngineeringDiscipline.identifier.ilike(pattern),
+                        EngineeringDiscipline.name.ilike(pattern),
+                        EngineeringDiscipline.description.ilike(pattern),
+                    )
+                )
+        return (
+            select(EngineeringDiscipline)
+            .where(*clauses)
+            .order_by(
+                EngineeringDiscipline.name.asc(),
+                EngineeringDiscipline.id.asc(),
+            )
+        )
 
     def list_all(
-        self, *, include_inactive: bool = False
+        self, *, include_inactive: bool = False, search: str | None = None
     ) -> Sequence[EngineeringDiscipline]:
         return (
-            self.db.execute(self._list_stmt(include_inactive=include_inactive))
+            self.db.execute(
+                self._list_stmt(include_inactive=include_inactive, search=search)
+            )
             .scalars()
             .all()
         )
@@ -60,19 +82,20 @@ class EngineeringDisciplineRepository(BaseRepository[EngineeringDiscipline]):
         self,
         *,
         include_inactive: bool = False,
+        search: str | None = None,
         limit: int = 20,
         offset: int = 0,
     ) -> tuple[Sequence[EngineeringDiscipline], int]:
         self._validate_pagination(limit, offset)
-        base_stmt = self._list_stmt(include_inactive=include_inactive)
-        total = (
+        base_stmt = self._list_stmt(include_inactive=include_inactive, search=search)
+        total = int(
             self.db.execute(
                 select(func.count()).select_from(base_stmt.subquery())
-            ).scalar_one()
+            ).scalar()
             or 0
         )
         rows = self.db.execute(base_stmt.limit(limit).offset(offset)).scalars().all()
-        return rows, int(total)
+        return rows, total
 
     def get_by_ids(
         self, discipline_ids: Sequence[uuid.UUID]
@@ -91,9 +114,13 @@ class SubjectRepository(BaseRepository[Subject]):
 
     def get_by_id(self, subject_id: uuid.UUID) -> Subject | None:
         stmt = (
-            select(self.model)
-            .options(selectinload(self.model.discipline_subjects))
-            .where(self.model.id == subject_id)
+            select(Subject)
+            .options(
+                selectinload(Subject.discipline_subjects).selectinload(
+                    DisciplineSubject.discipline
+                )
+            )
+            .where(Subject.id == subject_id)
         )
         return self.db.execute(stmt).scalar_one_or_none()
 
@@ -101,7 +128,16 @@ class SubjectRepository(BaseRepository[Subject]):
         stripped = identifier.strip().lower()
         if not stripped:
             return None
-        stmt = select(self.model).where(func.lower(self.model.identifier) == stripped)
+        stmt = select(Subject).where(func.lower(Subject.identifier) == stripped)
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def get_discipline_subject_link(
+        self, discipline_id: uuid.UUID, subject_id: uuid.UUID
+    ) -> DisciplineSubject | None:
+        stmt = select(DisciplineSubject).where(
+            DisciplineSubject.discipline_id == discipline_id,
+            DisciplineSubject.subject_id == subject_id,
+        )
         return self.db.execute(stmt).scalar_one_or_none()
 
     def _list_stmt(
@@ -109,9 +145,10 @@ class SubjectRepository(BaseRepository[Subject]):
         *,
         discipline_id: uuid.UUID | None = None,
         include_inactive: bool = False,
+        search: str | None = None,
     ) -> Any:
-        stmt = select(self.model).options(
-            selectinload(self.model.discipline_subjects).selectinload(
+        stmt = select(Subject).options(
+            selectinload(Subject.discipline_subjects).selectinload(
                 DisciplineSubject.discipline
             )
         )
@@ -119,20 +156,31 @@ class SubjectRepository(BaseRepository[Subject]):
             stmt = (
                 stmt.join(
                     DisciplineSubject,
-                    DisciplineSubject.subject_id == self.model.id,
+                    DisciplineSubject.subject_id == Subject.id,
                 )
                 .where(DisciplineSubject.discipline_id == discipline_id)
                 .order_by(
                     DisciplineSubject.order_index.asc(),
-                    self.model.name.asc(),
-                    self.model.id.asc(),
+                    Subject.name.asc(),
+                    Subject.id.asc(),
                 )
             )
         else:
-            stmt = stmt.order_by(self.model.name.asc(), self.model.id.asc())
+            stmt = stmt.order_by(Subject.name.asc(), Subject.id.asc())
 
         if not include_inactive:
-            stmt = stmt.where(self.model.is_active.is_(True))
+            stmt = stmt.where(Subject.is_active.is_(True))
+        if search:
+            stripped = search.strip()
+            if stripped:
+                pattern = f"%{stripped}%"
+                stmt = stmt.where(
+                    or_(
+                        Subject.identifier.ilike(pattern),
+                        Subject.name.ilike(pattern),
+                        Subject.description.ilike(pattern),
+                    )
+                )
         return stmt
 
     def list_all(
@@ -140,9 +188,12 @@ class SubjectRepository(BaseRepository[Subject]):
         *,
         discipline_id: uuid.UUID | None = None,
         include_inactive: bool = False,
+        search: str | None = None,
     ) -> Sequence[Subject]:
         stmt = self._list_stmt(
-            discipline_id=discipline_id, include_inactive=include_inactive
+            discipline_id=discipline_id,
+            include_inactive=include_inactive,
+            search=search,
         )
         return self.db.execute(stmt).scalars().all()
 
@@ -151,30 +202,44 @@ class SubjectRepository(BaseRepository[Subject]):
         *,
         discipline_id: uuid.UUID | None = None,
         include_inactive: bool = False,
+        search: str | None = None,
         limit: int = 20,
         offset: int = 0,
     ) -> tuple[Sequence[Subject], int]:
         EngineeringDisciplineRepository._validate_pagination(limit, offset)
         base_stmt = self._list_stmt(
-            discipline_id=discipline_id, include_inactive=include_inactive
+            discipline_id=discipline_id,
+            include_inactive=include_inactive,
+            search=search,
         )
-        count_stmt = select(self.model.id)
+        count_stmt = select(Subject.id)
         if discipline_id is not None:
             count_stmt = count_stmt.join(
                 DisciplineSubject,
-                DisciplineSubject.subject_id == self.model.id,
+                DisciplineSubject.subject_id == Subject.id,
             ).where(DisciplineSubject.discipline_id == discipline_id)
         if not include_inactive:
-            count_stmt = count_stmt.where(self.model.is_active.is_(True))
+            count_stmt = count_stmt.where(Subject.is_active.is_(True))
+        if search:
+            stripped = search.strip()
+            if stripped:
+                pattern = f"%{stripped}%"
+                count_stmt = count_stmt.where(
+                    or_(
+                        Subject.identifier.ilike(pattern),
+                        Subject.name.ilike(pattern),
+                        Subject.description.ilike(pattern),
+                    )
+                )
 
-        total = (
+        total = int(
             self.db.execute(
                 select(func.count()).select_from(count_stmt.subquery())
-            ).scalar_one()
+            ).scalar()
             or 0
         )
         rows = self.db.execute(base_stmt.limit(limit).offset(offset)).scalars().all()
-        return rows, int(total)
+        return rows, total
 
 
 class TopicRepository(BaseRepository[Topic]):
@@ -219,38 +284,51 @@ class TopicRepository(BaseRepository[Topic]):
         subject_id: uuid.UUID | None = None,
         skill_id: uuid.UUID | None = None,
         include_inactive: bool = False,
+        search: str | None = None,
     ) -> Any:
         stmt = (
-            select(self.model)
-            .join(Subject, Subject.id == self.model.subject_id)
-            .options(selectinload(self.model.subject))
+            select(Topic)
+            .join(Subject, Subject.id == Topic.subject_id)
+            .options(selectinload(Topic.subject))
         )
 
         if discipline_id is not None:
             disc_subj_subq = select(DisciplineSubject.subject_id).where(
                 DisciplineSubject.discipline_id == discipline_id
             )
-            stmt = stmt.where(self.model.subject_id.in_(disc_subj_subq))
+            stmt = stmt.where(Topic.subject_id.in_(disc_subj_subq))
 
         if subject_id is not None:
-            stmt = stmt.where(self.model.subject_id == subject_id)
+            stmt = stmt.where(Topic.subject_id == subject_id)
 
         if skill_id is not None:
             skill_topic_subq = select(TopicSkill.topic_id).where(
                 TopicSkill.skill_id == skill_id
             )
-            stmt = stmt.where(self.model.id.in_(skill_topic_subq))
+            stmt = stmt.where(Topic.id.in_(skill_topic_subq))
 
         if not include_inactive:
             stmt = stmt.where(
-                self.model.is_active.is_(True),
+                Topic.is_active.is_(True),
                 Subject.is_active.is_(True),
             )
 
+        if search:
+            stripped = search.strip()
+            if stripped:
+                pattern = f"%{stripped}%"
+                stmt = stmt.where(
+                    or_(
+                        Topic.identifier.ilike(pattern),
+                        Topic.name.ilike(pattern),
+                        Topic.description.ilike(pattern),
+                    )
+                )
+
         return stmt.order_by(
-            self.model.order_index.asc(),
-            self.model.name.asc(),
-            self.model.id.asc(),
+            Topic.order_index.asc(),
+            Topic.name.asc(),
+            Topic.id.asc(),
         )
 
     def list_all(
@@ -260,12 +338,14 @@ class TopicRepository(BaseRepository[Topic]):
         subject_id: uuid.UUID | None = None,
         skill_id: uuid.UUID | None = None,
         include_inactive: bool = False,
+        search: str | None = None,
     ) -> Sequence[Topic]:
         stmt = self._list_stmt(
             discipline_id=discipline_id,
             subject_id=subject_id,
             skill_id=skill_id,
             include_inactive=include_inactive,
+            search=search,
         )
         return self.db.execute(stmt).scalars().all()
 
@@ -276,6 +356,7 @@ class TopicRepository(BaseRepository[Topic]):
         subject_id: uuid.UUID | None = None,
         skill_id: uuid.UUID | None = None,
         include_inactive: bool = False,
+        search: str | None = None,
         limit: int = 20,
         offset: int = 0,
     ) -> tuple[Sequence[Topic], int]:
@@ -285,15 +366,25 @@ class TopicRepository(BaseRepository[Topic]):
             subject_id=subject_id,
             skill_id=skill_id,
             include_inactive=include_inactive,
+            search=search,
         )
-        total = (
+        total = int(
             self.db.execute(
                 select(func.count()).select_from(base_stmt.subquery())
-            ).scalar_one()
+            ).scalar()
             or 0
         )
         rows = self.db.execute(base_stmt.limit(limit).offset(offset)).scalars().all()
-        return rows, int(total)
+        return rows, total
+
+    def get_topic_skill_link(
+        self, topic_id: uuid.UUID, skill_id: uuid.UUID
+    ) -> TopicSkill | None:
+        stmt = select(TopicSkill).where(
+            TopicSkill.topic_id == topic_id,
+            TopicSkill.skill_id == skill_id,
+        )
+        return self.db.execute(stmt).scalar_one_or_none()
 
     def get_prerequisite_link(
         self, topic_id: uuid.UUID, prerequisite_topic_id: uuid.UUID
@@ -330,3 +421,81 @@ class TopicRepository(BaseRepository[Topic]):
             TopicPrerequisite.topic_id, TopicPrerequisite.prerequisite_topic_id
         )
         return [(row[0], row[1]) for row in self.db.execute(stmt).all()]
+
+
+class LearningObjectiveRepository(BaseRepository[LearningObjective]):
+    """Repository for querying and persisting LearningObjective entities."""
+
+    def __init__(self, db: Session):
+        super().__init__(LearningObjective, db)
+
+    def get_by_id(self, objective_id: uuid.UUID) -> LearningObjective | None:
+        stmt = (
+            select(LearningObjective)
+            .options(
+                selectinload(LearningObjective.topic),
+                selectinload(LearningObjective.competency),
+            )
+            .where(LearningObjective.id == objective_id)
+        )
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def get_by_identifier(self, identifier: str) -> LearningObjective | None:
+        stripped = identifier.strip().lower()
+        if not stripped:
+            return None
+        stmt = select(LearningObjective).where(
+            func.lower(LearningObjective.identifier) == stripped
+        )
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def list_paginated(
+        self,
+        *,
+        topic_id: uuid.UUID | None = None,
+        competency_id: uuid.UUID | None = None,
+        include_inactive: bool = False,
+        search: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[Sequence[LearningObjective], int]:
+        EngineeringDisciplineRepository._validate_pagination(limit, offset)
+        clauses: list[ColumnElement[bool]] = []
+        if topic_id is not None:
+            clauses.append(LearningObjective.topic_id == topic_id)
+        if competency_id is not None:
+            clauses.append(LearningObjective.competency_id == competency_id)
+        if not include_inactive:
+            clauses.append(LearningObjective.is_active.is_(True))
+        if search:
+            stripped = search.strip()
+            if stripped:
+                pattern = f"%{stripped}%"
+                clauses.append(
+                    or_(
+                        LearningObjective.identifier.ilike(pattern),
+                        LearningObjective.title.ilike(pattern),
+                        LearningObjective.description.ilike(pattern),
+                    )
+                )
+
+        base_stmt = select(LearningObjective).where(*clauses)
+        total = int(
+            self.db.execute(
+                select(func.count()).select_from(base_stmt.subquery())
+            ).scalar()
+            or 0
+        )
+        rows = (
+            self.db.execute(
+                base_stmt.order_by(
+                    LearningObjective.identifier.asc(),
+                    LearningObjective.id.asc(),
+                )
+                .limit(limit)
+                .offset(offset)
+            )
+            .scalars()
+            .all()
+        )
+        return rows, total

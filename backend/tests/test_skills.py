@@ -468,8 +468,8 @@ def test_seed_catalog_is_repeatable_and_preserves_existing_data(
 
 def test_no_public_skill_write_endpoints_exposed(client: TestClient) -> None:
     """
-    Verifies the architectural constraint that no public write endpoints exist
-    for creating, updating, or deleting Skill catalog entries.
+    Verifies the architectural constraint that no unauthenticated/public write endpoints
+    exist for creating, updating, or deleting Skill catalog entries.
     """
     dummy_payload = {
         "canonical_name": "InjectedSkill",
@@ -477,16 +477,16 @@ def test_no_public_skill_write_endpoints_exposed(client: TestClient) -> None:
     }
     random_id = uuid.uuid4()
 
-    # POST /api/v1/skills must not exist
-    assert client.post("/api/v1/skills", json=dummy_payload).status_code in [404, 405]
+    # POST /api/v1/skills requires admin auth (never publicly accessible)
+    assert client.post("/api/v1/skills", json=dummy_payload).status_code == 401
 
     # PUT /api/v1/skills/{id} must not exist
     assert client.put(
         f"/api/v1/skills/{random_id}", json=dummy_payload
-    ).status_code in [404, 405]
+    ).status_code in [401, 404, 405]
 
     # DELETE /api/v1/skills/{id} must not exist
-    assert client.delete(f"/api/v1/skills/{random_id}").status_code in [404, 405]
+    assert client.delete(f"/api/v1/skills/{random_id}").status_code in [401, 404, 405]
 
 
 # =========================================================================

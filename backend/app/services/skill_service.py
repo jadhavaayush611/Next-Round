@@ -3,7 +3,6 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from fastapi import HTTPException, status
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -14,22 +13,24 @@ from app.schemas.skill import SkillCreate, SkillResponse, SkillUpdate
 from app.utils.skill_normalization import clean_aliases, normalize_skill_name
 
 
-class SkillAlreadyExistsError(Exception):
+class SkillError(Exception):
+    """Base exception for skill catalog domain operations."""
+
+
+class SkillNotFoundError(SkillError):
+    """Raised when a requested skill does not exist in the catalog."""
+
+
+class SkillAlreadyExistsError(SkillError):
     """Raised when attempting to create a skill with an existing canonical name."""
 
-    pass
 
-
-class AliasCollisionError(Exception):
+class AliasCollisionError(SkillError):
     """Raised when an alias collides with an existing canonical name or another skill's alias."""
 
-    pass
 
-
-class AmbiguousSkillError(Exception):
+class AmbiguousSkillError(SkillError):
     """Raised when resolving a skill query that matches multiple conflicting skills."""
-
-    pass
 
 
 @dataclass(frozen=True)
@@ -111,10 +112,7 @@ class SkillService:
         """Retrieve a skill by its UUID primary key."""
         skill = self.skill_repo.get_by_id(skill_id)
         if not skill:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Skill not found in catalog.",
-            )
+            raise SkillNotFoundError("Skill not found in catalog.")
         return SkillResponse.model_validate(skill)
 
     def get_by_canonical_name(self, name: str) -> SkillResponse | None:
@@ -239,6 +237,23 @@ class SkillService:
         skills = self.skill_repo.list_all(category=category)
         return [SkillResponse.model_validate(s) for s in skills]
 
+    def list_skills_paginated(
+        self,
+        *,
+        category: str | None = None,
+        search: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[SkillResponse], int]:
+        """List canonical skills with filtering, search, pagination, and total count."""
+        skills, total = self.skill_repo.list_paginated(
+            category=category,
+            search=search,
+            limit=limit,
+            offset=offset,
+        )
+        return [SkillResponse.model_validate(s) for s in skills], total
+
     def list_categories(self) -> list[str]:
         """List all unique skill categories in the catalog."""
         return list(self.skill_repo.list_categories())
@@ -249,10 +264,7 @@ class SkillService:
         """Update an existing skill's attributes while preserving uniqueness and collision safety."""
         skill = self.skill_repo.get_by_id(skill_id)
         if not skill:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Skill not found in catalog.",
-            )
+            raise SkillNotFoundError("Skill not found in catalog.")
 
         update_dict: dict[str, Any] = {}
         if skill_update.canonical_name is not None:
@@ -263,6 +275,13 @@ class SkillService:
                 raise SkillAlreadyExistsError(
                     f"Skill with canonical name '{skill_update.canonical_name}' already exists."
                 )
+            alias_holders = self.skill_repo.find_by_alias(skill_update.canonical_name)
+            for holder in alias_holders:
+                if holder.id != skill.id:
+                    raise AliasCollisionError(
+                        f"Canonical name '{skill_update.canonical_name}' collides with alias "
+                        f"of existing skill '{holder.canonical_name}'."
+                    )
             update_dict["canonical_name"] = skill_update.canonical_name
 
         if skill_update.category is not None:

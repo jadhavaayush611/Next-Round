@@ -1,16 +1,20 @@
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Literal
 
 from fastapi import HTTPException, status
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.security import create_access_token, get_password_hash, verify_password
 from app.models.user import User
 from app.repositories.user import UserRepository
 from app.schemas.token import Token
-from app.schemas.user import UserCreate, UserUpdate
+from app.schemas.user import UserCreate, UserRoleUpdate, UserStatusUpdate, UserUpdate
+
+ALLOWED_USER_ROLES: frozenset[str] = frozenset({"user", "reviewer", "admin"})
 
 
 class UserService:
@@ -166,4 +170,127 @@ class UserService:
                     status_code=status.HTTP_409_CONFLICT,
                     detail="Email is already registered.",
                 ) from exc
+            raise
+
+    def list_users_paginated(
+        self,
+        *,
+        role: str | None = None,
+        is_active: bool | None = None,
+        search: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[Sequence[User], int]:
+        """Admin-only paginated user listing with role, active status, and search filters."""
+        if role is not None and role.strip().lower() not in ALLOWED_USER_ROLES:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Invalid role filter '{role}'. Allowed roles: {', '.join(sorted(ALLOWED_USER_ROLES))}.",
+            )
+        return self.user_repo.list_paginated(
+            role=role,
+            is_active=is_active,
+            search=search,
+            limit=limit,
+            offset=offset,
+        )
+
+    def _acquire_admin_mutation_lock(self) -> None:
+        """
+        Serialize administrator role and status mutations on PostgreSQL using a
+        transaction-scoped advisory lock so last-active-admin checks are race-safe.
+        """
+        bind = self.db.get_bind()
+        if bind is not None and bind.dialect.name == "postgresql":
+            self.db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext('users_admin_governance'))")
+            )
+
+    def _ensure_admin_governance_safe(
+        self,
+        *,
+        actor_admin: User,
+        target_user: User,
+        new_role: str,
+        new_is_active: bool,
+    ) -> None:
+        if target_user.id == actor_admin.id and new_role != "admin":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Administrators cannot demote their own role.",
+            )
+        if target_user.id == actor_admin.id and not new_is_active:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Administrators cannot deactivate their own account.",
+            )
+        if (
+            target_user.role == "admin"
+            and target_user.is_active
+            and (new_role != "admin" or not new_is_active)
+        ):
+            active_admin_count = self.user_repo.count_active_by_role("admin")
+            if active_admin_count <= 1:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Cannot demote or deactivate the last active administrator.",
+                )
+
+    def update_user_role(
+        self,
+        user_id: uuid.UUID,
+        role_in: UserRoleUpdate,
+        *,
+        actor_admin: User,
+    ) -> User:
+        """Admin-only role update with self-demotion and last-active-admin protection."""
+        if role_in.role not in ALLOWED_USER_ROLES:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Invalid role '{role_in.role}'.",
+            )
+        self._acquire_admin_mutation_lock()
+        target_user = self.get_user_by_id(user_id)
+        self._ensure_admin_governance_safe(
+            actor_admin=actor_admin,
+            target_user=target_user,
+            new_role=role_in.role,
+            new_is_active=target_user.is_active,
+        )
+        if target_user.role == role_in.role:
+            return target_user
+        try:
+            return self.user_repo.update(
+                target_user,
+                {"role": role_in.role, "updated_at": datetime.now(UTC)},
+            )
+        except SQLAlchemyError:
+            self.db.rollback()
+            raise
+
+    def update_user_status(
+        self,
+        user_id: uuid.UUID,
+        status_in: UserStatusUpdate,
+        *,
+        actor_admin: User,
+    ) -> User:
+        """Admin-only account activation/deactivation with self and last-admin protection."""
+        self._acquire_admin_mutation_lock()
+        target_user = self.get_user_by_id(user_id)
+        self._ensure_admin_governance_safe(
+            actor_admin=actor_admin,
+            target_user=target_user,
+            new_role=target_user.role,
+            new_is_active=status_in.is_active,
+        )
+        if target_user.is_active == status_in.is_active:
+            return target_user
+        try:
+            return self.user_repo.update(
+                target_user,
+                {"is_active": status_in.is_active, "updated_at": datetime.now(UTC)},
+            )
+        except SQLAlchemyError:
+            self.db.rollback()
             raise

@@ -20,8 +20,10 @@ from app.api.endpoints import (
     preparation,
     resumes,
     reviews,
+    skills,
     study_plans,
     taxonomy,
+    taxonomy_authoring,
     users,
 )
 
@@ -101,7 +103,12 @@ api_router.include_router(
 # Manual Review Foundation
 api_router.include_router(reviews.router, prefix="/reviews", tags=["reviews"])
 
-# Multi-Discipline Taxonomy Foundation (Phase 6.2)
+# Multi-Discipline Taxonomy Foundation (Phase 6.2 & Phase 7.2C Authoring)
+api_router.include_router(
+    taxonomy_authoring.router,
+    prefix="/taxonomy/authoring",
+    tags=["taxonomy-authoring"],
+)
 api_router.include_router(taxonomy.router, prefix="/taxonomy", tags=["taxonomy"])
 api_router.include_router(
     candidate_disciplines.router,
@@ -157,4 +164,11 @@ api_router.include_router(
     competencies.router,
     prefix="/competencies",
     tags=["competencies"],
+)
+
+# Skills Catalog Authoring (Phase 7.2B)
+api_router.include_router(
+    skills.router,
+    prefix="/skills",
+    tags=["skills"],
 )

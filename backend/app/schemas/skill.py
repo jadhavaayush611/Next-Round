@@ -2,7 +2,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.utils.skill_normalization import clean_aliases
 
@@ -71,9 +71,9 @@ class SkillUpdate(BaseModel):
 
     @field_validator("canonical_name", mode="before")
     @classmethod
-    def validate_canonical_name(cls, v: Any) -> str | None:
+    def validate_canonical_name(cls, v: Any) -> str:
         if v is None:
-            return None
+            raise ValueError("canonical_name cannot be null")
         if not isinstance(v, str):
             raise ValueError("canonical_name must be a string")
         stripped = " ".join(v.strip().split())
@@ -87,9 +87,9 @@ class SkillUpdate(BaseModel):
 
     @field_validator("category", mode="before")
     @classmethod
-    def validate_category(cls, v: Any) -> str | None:
+    def validate_category(cls, v: Any) -> str:
         if v is None:
-            return None
+            raise ValueError("category cannot be null")
         if not isinstance(v, str):
             raise ValueError("category must be a string")
         stripped = " ".join(v.strip().split())
@@ -101,12 +101,18 @@ class SkillUpdate(BaseModel):
 
     @field_validator("aliases", mode="before")
     @classmethod
-    def validate_aliases(cls, v: Any) -> list[str] | None:
+    def validate_aliases(cls, v: Any) -> list[str]:
         if v is None:
-            return None
+            raise ValueError("aliases cannot be null")
         if not isinstance(v, list):
             raise ValueError("aliases must be a list of strings")
         return clean_aliases(v)
+
+    @model_validator(mode="after")
+    def validate_non_empty_patch(self) -> "SkillUpdate":
+        if not self.model_fields_set:
+            raise ValueError("At least one updatable field must be provided.")
+        return self
 
 
 class SkillResponse(BaseModel):

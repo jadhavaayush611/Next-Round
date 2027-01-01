@@ -1,7 +1,7 @@
 import uuid
 from collections.abc import Collection, Sequence
 
-from sqlalchemy import func, select
+from sqlalchemy import ColumnElement, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.models.skill import Skill
@@ -73,6 +73,43 @@ class SkillRepository(BaseRepository[Skill]):
                     matched.append(skill)
                     break
         return matched
+
+    def list_paginated(
+        self,
+        *,
+        category: str | None = None,
+        search: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[Sequence[Skill], int]:
+        """List skills with optional category, search, pagination, and total count."""
+        clauses: list[ColumnElement[bool]] = []
+        if category is not None:
+            norm_cat = normalize_skill_name(category)
+            if norm_cat:
+                clauses.append(func.lower(Skill.category) == norm_cat)
+        if search:
+            stripped_search = search.strip()
+            if stripped_search:
+                pattern = f"%{stripped_search}%"
+                clauses.append(
+                    or_(
+                        Skill.canonical_name.ilike(pattern),
+                        Skill.category.ilike(pattern),
+                    )
+                )
+
+        base_stmt = select(Skill).where(*clauses)
+        count_stmt = select(func.count()).select_from(base_stmt.subquery())
+        total = int(self.db.execute(count_stmt).scalar() or 0)
+
+        stmt = (
+            base_stmt.order_by(Skill.canonical_name.asc(), Skill.id.asc())
+            .offset(offset)
+            .limit(limit)
+        )
+        items = self.db.execute(stmt).scalars().all()
+        return items, total
 
     def count(self) -> int:
         """Count total registered skills in the catalog."""

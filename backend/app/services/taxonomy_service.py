@@ -6,27 +6,46 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.taxonomy import (
+    DisciplineSubject,
+    EngineeringDiscipline,
+    LearningObjective,
     PrerequisiteType,
     Subject,
     Topic,
     TopicPrerequisite,
+    TopicSkill,
 )
+from app.repositories.competency import CompetencyRepository
+from app.repositories.skill import SkillRepository
 from app.repositories.taxonomy import (
     EngineeringDisciplineRepository,
+    LearningObjectiveRepository,
     SubjectRepository,
     TopicRepository,
 )
 from app.schemas.taxonomy import (
     CompetencyMappingItem,
+    DisciplineCreate,
     DisciplineLinkSummary,
     DisciplineResponse,
+    DisciplineSubjectAttach,
+    DisciplineSubjectUpdate,
+    DisciplineUpdate,
+    LearningObjectiveCreate,
     LearningObjectiveResponse,
+    LearningObjectiveUpdate,
     SkillMappingItem,
+    SubjectCreate,
     SubjectResponse,
+    SubjectUpdate,
+    TopicCreate,
     TopicDetailResponse,
     TopicMappingsResponse,
+    TopicPrerequisiteCreate,
     TopicPrerequisiteResponse,
+    TopicSkillAttach,
     TopicSummaryResponse,
+    TopicUpdate,
 )
 from app.utils.taxonomy_validation import validate_taxonomy_filters
 
@@ -40,7 +59,11 @@ class TaxonomyNotFoundError(TaxonomyError):
 
 
 class TaxonomyValidationError(TaxonomyError):
-    """Raised when taxonomy filter parameters are hierarchically incompatible."""
+    """Raised when taxonomy filter parameters or authoring references are invalid."""
+
+
+class TaxonomyConflictError(TaxonomyError):
+    """Raised when a taxonomy identifier or association already exists (409)."""
 
 
 class PrerequisiteValidationError(TaxonomyError):
@@ -66,6 +89,9 @@ class TaxonomyService:
         self.discipline_repo = EngineeringDisciplineRepository(db)
         self.subject_repo = SubjectRepository(db)
         self.topic_repo = TopicRepository(db)
+        self.objective_repo = LearningObjectiveRepository(db)
+        self.skill_repo = SkillRepository(db)
+        self.competency_repo = CompetencyRepository(db)
 
     @staticmethod
     def _validate_pagination(limit: int, offset: int) -> None:
@@ -78,12 +104,14 @@ class TaxonomyService:
         self,
         *,
         include_inactive: bool = False,
+        search: str | None = None,
         limit: int = 20,
         offset: int = 0,
     ) -> tuple[list[DisciplineResponse], int]:
         self._validate_pagination(limit, offset)
         disciplines, total = self.discipline_repo.list_paginated(
             include_inactive=include_inactive,
+            search=search,
             limit=limit,
             offset=offset,
         )
@@ -94,6 +122,7 @@ class TaxonomyService:
         *,
         discipline_id: uuid.UUID | None = None,
         include_inactive: bool = False,
+        search: str | None = None,
         limit: int = 20,
         offset: int = 0,
     ) -> tuple[list[SubjectResponse], int]:
@@ -110,6 +139,7 @@ class TaxonomyService:
         subjects, total = self.subject_repo.list_paginated(
             discipline_id=discipline_id,
             include_inactive=include_inactive,
+            search=search,
             limit=limit,
             offset=offset,
         )
@@ -125,6 +155,7 @@ class TaxonomyService:
         subject_id: uuid.UUID | None = None,
         skill_id: uuid.UUID | None = None,
         include_inactive: bool = False,
+        search: str | None = None,
         limit: int = 20,
         offset: int = 0,
     ) -> tuple[list[TopicSummaryResponse], int]:
@@ -144,6 +175,7 @@ class TaxonomyService:
             subject_id=subject_id,
             skill_id=skill_id,
             include_inactive=include_inactive,
+            search=search,
             limit=limit,
             offset=offset,
         )
@@ -313,6 +345,348 @@ class TaxonomyService:
             self.db.commit()
         else:
             self.db.flush()
+
+    # ------------------------------------------------------------------
+    # Admin Authoring Operations (Phase 7.2C)
+    # ------------------------------------------------------------------
+
+    def create_discipline(self, payload: DisciplineCreate) -> DisciplineResponse:
+        if self.discipline_repo.get_by_identifier(payload.identifier) is not None:
+            raise TaxonomyConflictError(
+                f"Engineering discipline '{payload.identifier}' already exists."
+            )
+        discipline = EngineeringDiscipline(
+            identifier=payload.identifier,
+            name=payload.name,
+            description=payload.description,
+            is_active=payload.is_active,
+        )
+        try:
+            created = self.discipline_repo.create(discipline)
+        except IntegrityError as exc:
+            self.db.rollback()
+            raise TaxonomyConflictError(
+                f"Engineering discipline '{payload.identifier}' already exists."
+            ) from exc
+        return DisciplineResponse.model_validate(created)
+
+    def get_discipline(self, discipline_id: uuid.UUID) -> DisciplineResponse:
+        discipline = self.discipline_repo.get_by_id(discipline_id)
+        if discipline is None:
+            raise TaxonomyNotFoundError(
+                f"Engineering discipline '{discipline_id}' not found."
+            )
+        return DisciplineResponse.model_validate(discipline)
+
+    def update_discipline(
+        self, discipline_id: uuid.UUID, payload: DisciplineUpdate
+    ) -> DisciplineResponse:
+        discipline = self.discipline_repo.get_by_id(discipline_id)
+        if discipline is None:
+            raise TaxonomyNotFoundError(
+                f"Engineering discipline '{discipline_id}' not found."
+            )
+        update_data = payload.model_dump(exclude_unset=True)
+        updated = self.discipline_repo.update(discipline, update_data)
+        return DisciplineResponse.model_validate(updated)
+
+    def create_subject(self, payload: SubjectCreate) -> SubjectResponse:
+        if self.subject_repo.get_by_identifier(payload.identifier) is not None:
+            raise TaxonomyConflictError(
+                f"Subject '{payload.identifier}' already exists."
+            )
+        subject = Subject(
+            identifier=payload.identifier,
+            name=payload.name,
+            description=payload.description,
+            is_active=payload.is_active,
+        )
+        try:
+            created = self.subject_repo.create(subject)
+        except IntegrityError as exc:
+            self.db.rollback()
+            raise TaxonomyConflictError(
+                f"Subject '{payload.identifier}' already exists."
+            ) from exc
+        reloaded = self.subject_repo.get_by_id(created.id)
+        assert reloaded is not None
+        return self._to_subject_response(reloaded, include_inactive=True)
+
+    def get_subject(self, subject_id: uuid.UUID) -> SubjectResponse:
+        subject = self.subject_repo.get_by_id(subject_id)
+        if subject is None:
+            raise TaxonomyNotFoundError(f"Subject '{subject_id}' not found.")
+        return self._to_subject_response(subject, include_inactive=True)
+
+    def update_subject(
+        self, subject_id: uuid.UUID, payload: SubjectUpdate
+    ) -> SubjectResponse:
+        subject = self.subject_repo.get_by_id(subject_id)
+        if subject is None:
+            raise TaxonomyNotFoundError(f"Subject '{subject_id}' not found.")
+        update_data = payload.model_dump(exclude_unset=True)
+        self.subject_repo.update(subject, update_data)
+        reloaded = self.subject_repo.get_by_id(subject_id)
+        assert reloaded is not None
+        return self._to_subject_response(reloaded, include_inactive=True)
+
+    def attach_subject_to_discipline(
+        self, discipline_id: uuid.UUID, payload: DisciplineSubjectAttach
+    ) -> SubjectResponse:
+        discipline = self.discipline_repo.get_by_id(discipline_id)
+        if discipline is None:
+            raise TaxonomyNotFoundError(
+                f"Engineering discipline '{discipline_id}' not found."
+            )
+        if not discipline.is_active:
+            raise TaxonomyValidationError(
+                f"Engineering discipline '{discipline_id}' is inactive."
+            )
+        subject = self.subject_repo.get_by_id(payload.subject_id)
+        if subject is None:
+            raise TaxonomyNotFoundError(f"Subject '{payload.subject_id}' not found.")
+        if not subject.is_active:
+            raise TaxonomyValidationError(
+                f"Subject '{payload.subject_id}' is inactive."
+            )
+        if (
+            self.subject_repo.get_discipline_subject_link(
+                discipline_id, payload.subject_id
+            )
+            is not None
+        ):
+            raise TaxonomyConflictError(
+                "Subject is already attached to this engineering discipline."
+            )
+        link = DisciplineSubject(
+            discipline_id=discipline_id,
+            subject_id=payload.subject_id,
+            order_index=payload.order_index,
+            is_core=payload.is_core,
+        )
+        self.db.add(link)
+        try:
+            self.db.commit()
+        except IntegrityError as exc:
+            self.db.rollback()
+            raise TaxonomyConflictError(
+                "Subject is already attached to this engineering discipline."
+            ) from exc
+        return self.get_subject(payload.subject_id)
+
+    def update_discipline_subject_link(
+        self,
+        discipline_id: uuid.UUID,
+        subject_id: uuid.UUID,
+        payload: DisciplineSubjectUpdate,
+    ) -> SubjectResponse:
+        link = self.subject_repo.get_discipline_subject_link(discipline_id, subject_id)
+        if link is None:
+            raise TaxonomyNotFoundError("Discipline-subject association not found.")
+        for field, value in payload.model_dump(exclude_unset=True).items():
+            setattr(link, field, value)
+        self.db.commit()
+        return self.get_subject(subject_id)
+
+    def detach_subject_from_discipline(
+        self, discipline_id: uuid.UUID, subject_id: uuid.UUID
+    ) -> None:
+        link = self.subject_repo.get_discipline_subject_link(discipline_id, subject_id)
+        if link is None:
+            raise TaxonomyNotFoundError("Discipline-subject association not found.")
+        self.db.delete(link)
+        self.db.commit()
+
+    def create_topic(self, payload: TopicCreate) -> TopicDetailResponse:
+        subject = self.subject_repo.get_by_id(payload.subject_id)
+        if subject is None:
+            raise TaxonomyNotFoundError(f"Subject '{payload.subject_id}' not found.")
+        if not subject.is_active:
+            raise TaxonomyValidationError(
+                f"Subject '{payload.subject_id}' is inactive."
+            )
+        if (
+            self.topic_repo.get_by_subject_and_identifier(
+                payload.subject_id, payload.identifier
+            )
+            is not None
+        ):
+            raise TaxonomyConflictError(
+                f"Topic '{payload.identifier}' already exists in this subject."
+            )
+        topic = Topic(
+            subject_id=payload.subject_id,
+            identifier=payload.identifier,
+            name=payload.name,
+            description=payload.description,
+            order_index=payload.order_index,
+            is_active=payload.is_active,
+        )
+        try:
+            created = self.topic_repo.create(topic)
+        except IntegrityError as exc:
+            self.db.rollback()
+            raise TaxonomyConflictError(
+                f"Topic '{payload.identifier}' already exists in this subject."
+            ) from exc
+        return self.get_topic_detail(created.id, include_inactive=True)
+
+    def update_topic(
+        self, topic_id: uuid.UUID, payload: TopicUpdate
+    ) -> TopicDetailResponse:
+        topic = self.topic_repo.get_by_id(topic_id)
+        if topic is None:
+            raise TaxonomyNotFoundError(f"Topic '{topic_id}' not found.")
+        self.topic_repo.update(topic, payload.model_dump(exclude_unset=True))
+        return self.get_topic_detail(topic_id, include_inactive=True)
+
+    def attach_skill_to_topic(
+        self, topic_id: uuid.UUID, payload: TopicSkillAttach
+    ) -> TopicDetailResponse:
+        topic = self.topic_repo.get_by_id(topic_id)
+        if topic is None:
+            raise TaxonomyNotFoundError(f"Topic '{topic_id}' not found.")
+        if not topic.is_active:
+            raise TaxonomyValidationError(f"Topic '{topic_id}' is inactive.")
+        if self.skill_repo.get_by_id(payload.skill_id) is None:
+            raise TaxonomyValidationError(f"Skill '{payload.skill_id}' not found.")
+        if self.topic_repo.get_topic_skill_link(topic_id, payload.skill_id) is not None:
+            raise TaxonomyConflictError("Skill is already attached to this topic.")
+        link = TopicSkill(topic_id=topic_id, skill_id=payload.skill_id)
+        self.db.add(link)
+        try:
+            self.db.commit()
+        except IntegrityError as exc:
+            self.db.rollback()
+            raise TaxonomyConflictError(
+                "Skill is already attached to this topic."
+            ) from exc
+        return self.get_topic_detail(topic_id, include_inactive=True)
+
+    def detach_skill_from_topic(self, topic_id: uuid.UUID, skill_id: uuid.UUID) -> None:
+        link = self.topic_repo.get_topic_skill_link(topic_id, skill_id)
+        if link is None:
+            raise TaxonomyNotFoundError("Topic-skill association not found.")
+        self.db.delete(link)
+        self.db.commit()
+
+    def add_topic_prerequisite_response(
+        self, topic_id: uuid.UUID, payload: TopicPrerequisiteCreate
+    ) -> TopicPrerequisiteResponse:
+        topic = self.topic_repo.get_by_id(topic_id)
+        if topic is not None and not topic.is_active:
+            raise TaxonomyValidationError(f"Topic '{topic_id}' is inactive.")
+        prereq = self.topic_repo.get_by_id(payload.prerequisite_topic_id)
+        if prereq is not None and not prereq.is_active:
+            raise TaxonomyValidationError(
+                f"Prerequisite topic '{payload.prerequisite_topic_id}' is inactive."
+            )
+        link = self.add_topic_prerequisite(
+            topic_id=topic_id,
+            prerequisite_topic_id=payload.prerequisite_topic_id,
+            relationship_type=payload.relationship_type,
+        )
+        prereq_topic = self.topic_repo.get_by_id(link.prerequisite_topic_id)
+        assert prereq_topic is not None
+        return TopicPrerequisiteResponse(
+            prerequisite_topic_id=prereq_topic.id,
+            identifier=prereq_topic.identifier,
+            name=prereq_topic.name,
+            subject_id=prereq_topic.subject_id,
+            subject_identifier=prereq_topic.subject.identifier,
+            relationship_type=link.relationship_type,
+            is_active=prereq_topic.is_active,
+        )
+
+    def _validate_active_competency(self, competency_id: uuid.UUID) -> None:
+        competency = self.competency_repo.get_by_id(competency_id)
+        if competency is None:
+            raise TaxonomyValidationError(f"Competency '{competency_id}' not found.")
+        if not competency.is_active:
+            raise TaxonomyValidationError(
+                f"Competency '{competency_id}' is inactive and cannot be referenced."
+            )
+
+    def create_learning_objective(
+        self, payload: LearningObjectiveCreate
+    ) -> LearningObjectiveResponse:
+        topic = self.topic_repo.get_by_id(payload.topic_id)
+        if topic is None:
+            raise TaxonomyNotFoundError(f"Topic '{payload.topic_id}' not found.")
+        if not topic.is_active:
+            raise TaxonomyValidationError(f"Topic '{payload.topic_id}' is inactive.")
+        if self.objective_repo.get_by_identifier(payload.identifier) is not None:
+            raise TaxonomyConflictError(
+                f"Learning objective '{payload.identifier}' already exists."
+            )
+        if payload.competency_id is not None:
+            self._validate_active_competency(payload.competency_id)
+
+        objective = LearningObjective(
+            topic_id=payload.topic_id,
+            competency_id=payload.competency_id,
+            identifier=payload.identifier,
+            title=payload.title,
+            description=payload.description,
+            is_active=payload.is_active,
+        )
+        try:
+            created = self.objective_repo.create(objective)
+        except IntegrityError as exc:
+            self.db.rollback()
+            raise TaxonomyConflictError(
+                f"Learning objective '{payload.identifier}' already exists."
+            ) from exc
+        return LearningObjectiveResponse.model_validate(created)
+
+    def get_learning_objective(
+        self, objective_id: uuid.UUID
+    ) -> LearningObjectiveResponse:
+        objective = self.objective_repo.get_by_id(objective_id)
+        if objective is None:
+            raise TaxonomyNotFoundError(
+                f"Learning objective '{objective_id}' not found."
+            )
+        return LearningObjectiveResponse.model_validate(objective)
+
+    def list_learning_objectives(
+        self,
+        *,
+        topic_id: uuid.UUID | None = None,
+        competency_id: uuid.UUID | None = None,
+        include_inactive: bool = False,
+        search: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[LearningObjectiveResponse], int]:
+        self._validate_pagination(limit, offset)
+        items, total = self.objective_repo.list_paginated(
+            topic_id=topic_id,
+            competency_id=competency_id,
+            include_inactive=include_inactive,
+            search=search,
+            limit=limit,
+            offset=offset,
+        )
+        return [LearningObjectiveResponse.model_validate(item) for item in items], total
+
+    def update_learning_objective(
+        self, objective_id: uuid.UUID, payload: LearningObjectiveUpdate
+    ) -> LearningObjectiveResponse:
+        objective = self.objective_repo.get_by_id(objective_id)
+        if objective is None:
+            raise TaxonomyNotFoundError(
+                f"Learning objective '{objective_id}' not found."
+            )
+        if (
+            "competency_id" in payload.model_fields_set
+            and payload.competency_id is not None
+        ):
+            self._validate_active_competency(payload.competency_id)
+
+        update_data = payload.model_dump(exclude_unset=True)
+        updated = self.objective_repo.update(objective, update_data)
+        return LearningObjectiveResponse.model_validate(updated)
 
     # ------------------------------------------------------------------
     # Internal Helpers
