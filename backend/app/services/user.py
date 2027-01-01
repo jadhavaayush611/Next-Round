@@ -1,6 +1,6 @@
 import uuid
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 from fastapi import HTTPException, status
@@ -8,11 +8,26 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.core.security import create_access_token, get_password_hash, verify_password
+from app.config.settings import settings
+from app.core.security import (
+    create_access_token,
+    generate_refresh_token,
+    get_password_hash,
+    hash_refresh_token,
+    verify_password,
+)
+from app.models.refresh_token import RefreshToken
 from app.models.user import User
+from app.repositories.refresh_token import RefreshTokenRepository
 from app.repositories.user import UserRepository
-from app.schemas.token import Token
-from app.schemas.user import UserCreate, UserRoleUpdate, UserStatusUpdate, UserUpdate
+from app.schemas.token import LogoutRequest, Token
+from app.schemas.user import (
+    PasswordChangeRequest,
+    UserCreate,
+    UserRoleUpdate,
+    UserStatusUpdate,
+    UserUpdate,
+)
 
 ALLOWED_USER_ROLES: frozenset[str] = frozenset({"user", "reviewer", "admin"})
 
@@ -21,6 +36,13 @@ class UserService:
     def __init__(self, db: Session):
         self.db = db
         self.user_repo = UserRepository(db)
+        self.refresh_token_repo = RefreshTokenRepository(db)
+
+    @staticmethod
+    def _ensure_utc(dt: datetime) -> datetime:
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=UTC)
+        return dt.astimezone(UTC)
 
     @staticmethod
     def _classify_uniqueness_conflict(
@@ -122,8 +144,33 @@ class UserService:
                 ) from exc
             raise
 
+    def _issue_token_pair(self, user: User) -> Token:
+        access_token = create_access_token(
+            subject=user.id,
+            token_version=user.token_version,
+        )
+        raw_refresh, token_hash = generate_refresh_token()
+        now = datetime.now(UTC)
+        refresh_row = RefreshToken(
+            user_id=user.id,
+            token_hash=token_hash,
+            expires_at=now + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS),
+        )
+        self.db.add(refresh_row)
+        try:
+            self.db.commit()
+        except SQLAlchemyError:
+            self.db.rollback()
+            raise
+        return Token(
+            access_token=access_token,
+            token_type="bearer",
+            refresh_token=raw_refresh,
+            expires_in=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        )
+
     def authenticate_user(self, email: str, plain_password: str) -> Token:
-        """Authenticate user using email and password, returning a JWT access token."""
+        """Authenticate user using email and password, returning access and refresh tokens."""
         user = self.user_repo.get_by_email(email)
         if not user or not verify_password(plain_password, user.hashed_password):
             raise HTTPException(
@@ -139,8 +186,148 @@ class UserService:
                 headers={"WWW-Authenticate": "Bearer"},
             )
 
-        token = create_access_token(subject=user.id)
-        return Token(access_token=token, token_type="bearer")
+        return self._issue_token_pair(user)
+
+    def refresh_access_token(self, raw_refresh_token: str) -> Token:
+        """
+        Rotate an opaque refresh token and issue a new access/refresh pair.
+        Detects replay of revoked tokens and revokes all remaining active tokens
+        for that user.
+        """
+        token_hash = hash_refresh_token(raw_refresh_token)
+        rt = self.refresh_token_repo.get_by_hash(token_hash, for_update=True)
+        if rt is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid refresh token.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        now = datetime.now(UTC)
+        if rt.revoked_at is not None:
+            self.refresh_token_repo.revoke_all_for_user(rt.user_id, revoked_at=now)
+            self.db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Refresh token has been revoked.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        if self._ensure_utc(rt.expires_at) <= now:
+            rt.revoked_at = now
+            self.db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Refresh token has expired.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        user = self.user_repo.get(rt.user_id)
+        if user is None or not user.is_active:
+            rt.revoked_at = now
+            self.db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Inactive user account.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        new_raw, new_hash = generate_refresh_token()
+        new_rt = RefreshToken(
+            user_id=user.id,
+            token_hash=new_hash,
+            expires_at=now + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS),
+        )
+        self.db.add(new_rt)
+        try:
+            self.db.flush()
+            rt.revoked_at = now
+            rt.replaced_by_id = new_rt.id
+            self.db.commit()
+        except SQLAlchemyError:
+            self.db.rollback()
+            raise
+
+        access_token = create_access_token(
+            subject=user.id,
+            token_version=user.token_version,
+        )
+        return Token(
+            access_token=access_token,
+            token_type="bearer",
+            refresh_token=new_raw,
+            expires_in=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        )
+
+    def change_password(self, user: User, payload: PasswordChangeRequest) -> None:
+        """
+        Verify current password, prevent reuse, update hashed_password,
+        increment token_version, and revoke all active refresh tokens atomically.
+        """
+        if not verify_password(payload.current_password, user.hashed_password):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Current password is incorrect.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        if verify_password(payload.new_password, user.hashed_password):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="New password must be different from your current password.",
+            )
+
+        now = datetime.now(UTC)
+        try:
+            user.hashed_password = get_password_hash(payload.new_password)
+            user.token_version = user.token_version + 1
+            user.updated_at = now
+            self.refresh_token_repo.revoke_all_for_user(user.id, revoked_at=now)
+            self.db.commit()
+        except SQLAlchemyError:
+            self.db.rollback()
+            raise
+
+    def logout(self, user: User, payload: LogoutRequest) -> None:
+        """Revoke a single refresh token (owned by user) or all active sessions."""
+        now = datetime.now(UTC)
+        if payload.all_sessions:
+            try:
+                user.token_version = user.token_version + 1
+                user.updated_at = now
+                self.refresh_token_repo.revoke_all_for_user(user.id, revoked_at=now)
+                self.db.commit()
+            except SQLAlchemyError:
+                self.db.rollback()
+                raise
+            return
+
+        if payload.refresh_token:
+            token_hash = hash_refresh_token(payload.refresh_token)
+            rt = self.refresh_token_repo.get_by_hash(token_hash, for_update=True)
+            if rt is None:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Invalid refresh token.",
+                )
+            if rt.user_id != user.id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Cannot revoke a refresh token belonging to another user.",
+                )
+            if rt.revoked_at is None:
+                try:
+                    rt.revoked_at = now
+                    self.db.commit()
+                except SQLAlchemyError:
+                    self.db.rollback()
+                    raise
+            return
+
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Provide refresh_token or set all_sessions=true.",
+        )
 
     def update_user_profile(self, user: User, user_in: UserUpdate) -> User:
         """Update editable profile fields of the authenticated user."""

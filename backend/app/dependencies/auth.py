@@ -33,15 +33,21 @@ def get_current_user(
         user_id = payload.get("sub")
         if user_id is None:
             raise credentials_exception
-        token_payload = TokenPayload(sub=user_id)
-        if token_payload.sub is None:
+        token_payload = TokenPayload(
+            sub=user_id,
+            typ=payload.get("typ"),
+            tv=payload.get("tv"),
+        )
+        if token_payload.sub is None or token_payload.typ != "access":
             raise credentials_exception
-    except JWTError:
+        if token_payload.tv is None:
+            raise credentials_exception
+    except (JWTError, ValueError):
         raise credentials_exception from None
 
     user_repo = UserRepository(db)
     user = user_repo.get(token_payload.sub)
-    if user is None or not user.is_active:
+    if user is None or not user.is_active or token_payload.tv != user.token_version:
         raise credentials_exception
     return user
 

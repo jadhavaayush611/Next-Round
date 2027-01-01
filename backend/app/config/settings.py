@@ -67,6 +67,7 @@ class Settings(BaseSettings):
     JWT_SECRET: str = "dev_secret_key_change_in_production_123456789"
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
+    REFRESH_TOKEN_EXPIRE_DAYS: int = 30
 
     # Storage & Uploads
     STORAGE_LOCAL_ROOT: str = "uploads"

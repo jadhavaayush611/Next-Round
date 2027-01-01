@@ -55,6 +55,7 @@ from app.models.practice import (
     PracticeSessionItem,
     PracticeSessionStatus,
 )
+from app.models.refresh_token import RefreshToken
 from app.models.resume import Resume, ResumeStatus
 from app.models.resume_parse import ParseStatus, ResumeParse
 from app.models.role_requirement import (
@@ -95,6 +96,7 @@ from app.models.verification_result import (
 __all__ = [
     "Base",
     "User",
+    "RefreshToken",
     "Resume",
     "ResumeStatus",
     "ResumeParse",

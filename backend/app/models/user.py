@@ -2,7 +2,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Boolean, DateTime, String
+from sqlalchemy import Boolean, DateTime, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.session import Base
@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from app.models.candidate_skill import CandidateSkill
     from app.models.evaluation import ManualReview
     from app.models.evidence_source import EvidenceSource
+    from app.models.refresh_token import RefreshToken
     from app.models.resume import Resume
 
 
@@ -31,6 +32,9 @@ class User(Base):
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     role: Mapped[str] = mapped_column(String(50), default="user", nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    token_version: Mapped[int] = mapped_column(
+        Integer, default=1, server_default="1", nullable=False
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=lambda: datetime.now(UTC), nullable=False
     )
@@ -72,6 +76,11 @@ class User(Base):
     manual_reviews: Mapped[list["ManualReview"]] = relationship(
         "ManualReview",
         back_populates="reviewer",
+        cascade="all, delete-orphan",
+    )
+    refresh_tokens: Mapped[list["RefreshToken"]] = relationship(
+        "RefreshToken",
+        back_populates="user",
         cascade="all, delete-orphan",
     )
 

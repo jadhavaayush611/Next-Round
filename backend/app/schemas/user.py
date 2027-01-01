@@ -5,6 +5,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, field_validator, model_validator
 
+from app.core.security import validate_password_policy
+
 IMMUTABLE_FIELDS = {
     "email",
     "password",
@@ -27,6 +29,30 @@ class UserBase(BaseModel):
 
 class UserCreate(UserBase):
     password: str
+
+    @field_validator("password", mode="before")
+    @classmethod
+    def check_password_policy(cls, v: Any) -> str:
+        return validate_password_policy(v)
+
+
+class PasswordChangeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    current_password: str
+    new_password: str
+
+    @field_validator("current_password", mode="before")
+    @classmethod
+    def check_current_password(cls, v: Any) -> str:
+        if not isinstance(v, str) or not v.strip():
+            raise ValueError("current_password cannot be empty.")
+        return v
+
+    @field_validator("new_password", mode="before")
+    @classmethod
+    def check_new_password(cls, v: Any) -> str:
+        return validate_password_policy(v)
 
 
 class UserUpdate(BaseModel):
