@@ -91,12 +91,13 @@ def _seed_published_assessment(
     task_count: int,
     version: int = 1,
     status: AssessmentStatus = AssessmentStatus.PUBLISHED,
+    description_tag: str = "",
 ) -> AssessmentDefinition:
     defn = AssessmentDefinition(
         identifier=identifier,
         version=version,
         title=title,
-        description=f"Description for {title}",
+        description=f"Description for {title} {description_tag}".strip(),
         assessment_type=AssessmentType.PRACTICAL_CODING,
         difficulty=AssessmentDifficulty.INTERMEDIATE,
         duration_minutes=45,
@@ -142,49 +143,54 @@ def test_p1_assessment_catalog_list_bounded_query_count(db: Session) -> None:
     db.add(competency)
     db.flush()
 
+    uid = uuid.uuid4().hex[:8]
     # Seed 2 published assessments + 1 draft + 1 older superseded version
     _seed_published_assessment(
         db,
-        identifier="assess_alpha",
+        identifier=f"assess_alpha_{uid}",
         title="Alpha Assessment",
         competency=competency,
         task_count=3,
         version=1,
+        description_tag=uid,
     )
     _seed_published_assessment(
         db,
-        identifier="assess_beta",
+        identifier=f"assess_beta_{uid}",
         title="Beta Assessment",
         competency=competency,
         task_count=2,
         version=1,
+        description_tag=uid,
     )
     _seed_published_assessment(
         db,
-        identifier="assess_beta",
+        identifier=f"assess_beta_{uid}",
         title="Beta Assessment v2",
         competency=competency,
         task_count=4,
         version=2,
+        description_tag=uid,
     )
     _seed_published_assessment(
         db,
-        identifier="assess_draft",
+        identifier=f"assess_draft_{uid}",
         title="Draft Assessment",
         competency=competency,
         task_count=5,
         status=AssessmentStatus.DRAFT,
+        description_tag=uid,
     )
     db.commit()
 
     service = AssessmentCatalogService(db)
     (items_2, total_2), queries_2 = _measure(
-        db, lambda: service.list_published_assessments(limit=20, offset=0)
+        db, lambda: service.list_published_assessments(search=uid, limit=20, offset=0)
     )
     assert total_2 == 2
     assert [(i.identifier, i.version, i.task_count) for i in items_2] == [
-        ("assess_alpha", 1, 3),
-        ("assess_beta", 2, 4),
+        (f"assess_alpha_{uid}", 1, 3),
+        (f"assess_beta_{uid}", 2, 4),
     ]
     assert len(queries_2) == 2
 
@@ -192,15 +198,16 @@ def test_p1_assessment_catalog_list_bounded_query_count(db: Session) -> None:
     for idx in range(4):
         _seed_published_assessment(
             db,
-            identifier=f"assess_extra_{idx}",
+            identifier=f"assess_extra_{uid}_{idx}",
             title=f"Zeta Assessment {idx}",
             competency=competency,
             task_count=idx + 1,
+            description_tag=uid,
         )
     db.commit()
 
     (items_6, total_6), queries_6 = _measure(
-        db, lambda: service.list_published_assessments(limit=20, offset=0)
+        db, lambda: service.list_published_assessments(search=uid, limit=20, offset=0)
     )
     assert total_6 == 6
     assert len(items_6) == 6

@@ -3,10 +3,12 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import create_engine, event
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
 
+from app.db.session import Base
 from app.models.assessment_attempt import AssessmentAttempt, AttemptStatus
 from app.models.assessment_definition import (
     AssessmentDefinition,
@@ -152,25 +154,40 @@ def test_composite_fk_rejects_cross_version_submission(db: Session) -> None:
     Verifies that a TaskSubmission cannot reference a task from a different
     assessment version than its parent attempt.
     """
-    # Enable SQLite foreign keys if on SQLite, and restore afterwards
     bind = db.get_bind()
     is_sqlite = bool(bind and bind.dialect.name == "sqlite")
-    engine_obj: Any = getattr(bind, "engine", bind)
+
+    local_engine = None
+    local_session: Session | None = None
+    target_db = db
     if is_sqlite:
-        with engine_obj.connect().execution_options(
-            isolation_level="AUTOCOMMIT"
-        ) as raw_conn:
-            raw_conn.execute(text("PRAGMA foreign_keys = ON;"))
+        # Use an isolated SQLite engine with PRAGMA foreign_keys=ON on connect
+        # so we never switch conftest's shared StaticPool connection to AUTOCOMMIT.
+        local_engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+
+        @event.listens_for(local_engine, "connect")
+        def _enable_sqlite_fk(dbapi_connection: Any, _record: Any) -> None:
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
+
+        Base.metadata.create_all(bind=local_engine)
+        local_session = Session(bind=local_engine)
+        target_db = local_session
 
     try:
-        user = create_test_user(db)
+        user = create_test_user(target_db)
         # Definition v1 and Task v1
-        def1 = create_test_definition(db, "eval-cross-ver", version=1)
-        task1 = create_test_task(db, def1, order_index=0)
+        def1 = create_test_definition(target_db, "eval-cross-ver", version=1)
+        task1 = create_test_task(target_db, def1, order_index=0)
 
         # Definition v2 and Task v2
-        def2 = create_test_definition(db, "eval-cross-ver", version=2)
-        task2 = create_test_task(db, def2, order_index=0)
+        def2 = create_test_definition(target_db, "eval-cross-ver", version=2)
+        task2 = create_test_task(target_db, def2, order_index=0)
 
         # Attempt belongs to def1
         attempt1 = AssessmentAttempt(
@@ -179,8 +196,8 @@ def test_composite_fk_rejects_cross_version_submission(db: Session) -> None:
             status=AttemptStatus.INITIALIZED,
             attempt_number=1,
         )
-        db.add(attempt1)
-        db.flush()
+        target_db.add(attempt1)
+        target_db.flush()
 
         # Case A: Valid submission (matches def1 on both attempt and task)
         valid_sub = TaskSubmission(
@@ -191,15 +208,15 @@ def test_composite_fk_rejects_cross_version_submission(db: Session) -> None:
             status=TaskSubmissionStatus.NOT_STARTED,
             submission_payload={},
         )
-        db.add(valid_sub)
-        db.flush()
+        target_db.add(valid_sub)
+        target_db.flush()
         assert valid_sub.id is not None
 
         # Case B: Cross-version mismatch: attempt is from def1, but task is from def2!
         # If we set assessment_definition_id = def1.id, composite FK fk_task_submissions_task_def fails
         # because (task2.id, def1.id) does not exist in assessment_tasks!
         with pytest.raises(IntegrityError):
-            with db.begin_nested():
+            with target_db.begin_nested():
                 invalid_sub_1 = TaskSubmission(
                     attempt_id=attempt1.id,
                     task_id=task2.id,  # Belongs to def2, not def1!
@@ -208,13 +225,13 @@ def test_composite_fk_rejects_cross_version_submission(db: Session) -> None:
                     status=TaskSubmissionStatus.NOT_STARTED,
                     submission_payload={},
                 )
-                db.add(invalid_sub_1)
-                db.flush()
+                target_db.add(invalid_sub_1)
+                target_db.flush()
 
         # Case C: If we set assessment_definition_id = def2.id, composite FK fk_task_submissions_attempt_def fails
         # because (attempt1.id, def2.id) does not exist in assessment_attempts!
         with pytest.raises(IntegrityError):
-            with db.begin_nested():
+            with target_db.begin_nested():
                 invalid_sub_2 = TaskSubmission(
                     attempt_id=attempt1.id,  # Belongs to def1, not def2!
                     task_id=task2.id,
@@ -223,14 +240,14 @@ def test_composite_fk_rejects_cross_version_submission(db: Session) -> None:
                     status=TaskSubmissionStatus.NOT_STARTED,
                     submission_payload={},
                 )
-                db.add(invalid_sub_2)
-                db.flush()
+                target_db.add(invalid_sub_2)
+                target_db.flush()
     finally:
-        if is_sqlite:
-            with engine_obj.connect().execution_options(
-                isolation_level="AUTOCOMMIT"
-            ) as raw_conn:
-                raw_conn.execute(text("PRAGMA foreign_keys = OFF;"))
+        if local_session is not None:
+            local_session.rollback()
+            local_session.close()
+        if local_engine is not None:
+            local_engine.dispose()
 
 
 def test_unique_attempt_number_per_user_def_constraint(db: Session) -> None:

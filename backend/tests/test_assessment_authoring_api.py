@@ -233,14 +233,15 @@ def test_definition_crud_list_filters_patch_and_error_mapping(
         db, skill_name="Go", comp_identifier="comp-go-api"
     )
 
+    uid = uuid.uuid4().hex[:8]
     # Create two definitions
     r1 = client.post(
         "/api/v1/assessments/authoring",
         headers=admin_headers,
         json={
-            "identifier": "alpha-coding",
+            "identifier": f"alpha-coding-{uid}",
             "title": "Alpha Python Coding",
-            "description": "Asyncio and generators.",
+            "description": f"Asyncio and generators. [{uid}]",
             "assessment_type": "PRACTICAL_CODING",
             "difficulty": "INTERMEDIATE",
             "duration_minutes": 45,
@@ -264,9 +265,9 @@ def test_definition_crud_list_filters_patch_and_error_mapping(
         "/api/v1/assessments/authoring",
         headers=admin_headers,
         json={
-            "identifier": "beta-design",
+            "identifier": f"beta-design-{uid}",
             "title": "Beta Go Systems",
-            "description": "Distributed consensus.",
+            "description": f"Distributed consensus. [{uid}]",
             "assessment_type": "SYSTEM_DESIGN",
             "difficulty": "ADVANCED",
             "duration_minutes": 60,
@@ -280,14 +281,15 @@ def test_definition_crud_list_filters_patch_and_error_mapping(
     assert r2.status_code == status.HTTP_201_CREATED
     d2 = r2.json()
 
-    # List all + X-Total-Count + deterministic ordering + filters
+    # List scoped to this test's unique token + X-Total-Count + deterministic ordering + filters
     list_resp = client.get(
-        "/api/v1/assessments/authoring?limit=1&offset=0", headers=admin_headers
+        f"/api/v1/assessments/authoring?search={uid}&limit=1&offset=0",
+        headers=admin_headers,
     )
     assert list_resp.status_code == status.HTTP_200_OK
     assert list_resp.headers["X-Total-Count"] == "2"
     assert len(list_resp.json()) == 1
-    assert list_resp.json()[0]["identifier"] == "alpha-coding"
+    assert list_resp.json()[0]["identifier"] == f"alpha-coding-{uid}"
 
     skill_filtered = client.get(
         f"/api/v1/assessments/authoring?skill_id={skill_py.id}",
@@ -380,7 +382,7 @@ def test_definition_crud_list_filters_patch_and_error_mapping(
     )
     assert patch_ok.status_code == status.HTTP_200_OK
     assert patch_ok.json()["title"] == "Alpha Python v1 Updated"
-    assert patch_ok.json()["description"] == "Asyncio and generators."
+    assert patch_ok.json()["description"] == f"Asyncio and generators. [{uid}]"
     assert patch_ok.json()["duration_minutes"] is None
 
     # PATCH explicit null on non-nullable field & whitespace -> 422

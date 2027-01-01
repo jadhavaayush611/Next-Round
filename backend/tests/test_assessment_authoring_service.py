@@ -108,12 +108,13 @@ def test_authoring_list_all_statuses_filters_pagination_and_detail(
     )
     service = AssessmentCatalogService(db)
 
+    uid = uuid.uuid4().hex[:8]
     # Create v1 published + v2 draft for assess-alpha, and v1 deprecated for assess-beta
     v1 = service.create_definition(
         AssessmentDefinitionCreate(
-            identifier="assess-alpha",
+            identifier=f"assess-alpha-{uid}",
             title="Alpha Assessment",
-            description="Concurrency and async patterns.",
+            description=f"Concurrency and async patterns. [{uid}]",
             assessment_type=AssessmentType.PRACTICAL_CODING,
             difficulty=AssessmentDifficulty.INTERMEDIATE,
             duration_minutes=45,
@@ -128,9 +129,9 @@ def test_authoring_list_all_statuses_filters_pagination_and_detail(
 
     beta = service.create_definition(
         AssessmentDefinitionCreate(
-            identifier="assess-beta",
+            identifier=f"assess-beta-{uid}",
             title="Beta Systems",
-            description="Distributed systems design.",
+            description=f"Distributed systems design. [{uid}]",
             assessment_type=AssessmentType.SYSTEM_DESIGN,
             difficulty=AssessmentDifficulty.ADVANCED,
             duration_minutes=60,
@@ -144,23 +145,27 @@ def test_authoring_list_all_statuses_filters_pagination_and_detail(
     service.deprecate_assessment(beta.id)
 
     # All statuses returned in deterministic order: identifier ASC, version DESC
-    all_items, total_all = service.list_definitions_for_authoring(limit=10, offset=0)
+    all_items, total_all = service.list_definitions_for_authoring(
+        search=uid, limit=10, offset=0
+    )
     assert total_all == 3
     assert [(i.identifier, i.version, i.status, i.task_count) for i in all_items] == [
-        ("assess-alpha", 2, AssessmentStatus.DRAFT, 1),
-        ("assess-alpha", 1, AssessmentStatus.PUBLISHED, 1),
-        ("assess-beta", 1, AssessmentStatus.DEPRECATED, 2),
+        (f"assess-alpha-{uid}", 2, AssessmentStatus.DRAFT, 1),
+        (f"assess-alpha-{uid}", 1, AssessmentStatus.PUBLISHED, 1),
+        (f"assess-beta-{uid}", 1, AssessmentStatus.DEPRECATED, 2),
     ]
 
     # Pagination preserves total count
-    page, total_page = service.list_definitions_for_authoring(limit=1, offset=1)
+    page, total_page = service.list_definitions_for_authoring(
+        search=uid, limit=1, offset=1
+    )
     assert total_page == 3
     assert len(page) == 1
     assert page[0].id == v1.id
 
     # Filters: status, skill_id, search
     drafts, draft_total = service.list_definitions_for_authoring(
-        status=AssessmentStatus.DRAFT
+        status=AssessmentStatus.DRAFT, search=uid
     )
     assert draft_total == 1 and drafts[0].id == v2_draft.id
 
