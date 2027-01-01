@@ -1,6 +1,8 @@
+import hashlib
 import uuid
 from typing import Any
 
+from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -17,15 +19,19 @@ from app.repositories.assessment_task import AssessmentTaskRepository
 from app.repositories.competency import CompetencyRepository
 from app.repositories.evaluation_rubric import EvaluationRubricRepository
 from app.schemas.assessment import (
+    AssessmentAuthorDetailResponse,
+    AssessmentAuthorItemResponse,
     AssessmentCatalogItemResponse,
     AssessmentDefinitionCreate,
     AssessmentDefinitionUpdate,
     AssessmentDetailResponse,
+    AssessmentTaskAuthorResponse,
     AssessmentTaskCreate,
     AssessmentTaskUpdate,
     CandidateCompetencySummary,
     CandidateTaskResponse,
     EvaluationRubricCreate,
+    EvaluationRubricResponse,
     build_candidate_metadata,
     build_candidate_payload,
 )
@@ -63,6 +69,12 @@ class TaskNotFoundError(AssessmentCatalogError):
 
 class RubricNotFoundError(AssessmentCatalogError):
     """Raised when an evaluation rubric is not found."""
+
+    pass
+
+
+class AssessmentConflictError(AssessmentCatalogError):
+    """Raised when an authoring operation violates uniqueness or ordering constraints."""
 
     pass
 
@@ -219,6 +231,58 @@ class AssessmentCatalogService:
     # Internal Authoring & Version Management Operations
     # ==========================================================================
 
+    def list_definitions_for_authoring(
+        self,
+        identifier: str | None = None,
+        status: AssessmentStatus | None = None,
+        assessment_type: AssessmentType | None = None,
+        difficulty: AssessmentDifficulty | None = None,
+        skill_id: uuid.UUID | None = None,
+        search: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[AssessmentAuthorItemResponse], int]:
+        """List all assessment versions (DRAFT, PUBLISHED, DEPRECATED) for admin authoring."""
+        records, total = self.definition_repo.list_all_with_task_counts(
+            identifier=identifier,
+            status=status,
+            assessment_type=assessment_type,
+            difficulty=difficulty,
+            skill_id=skill_id,
+            search=search,
+            limit=limit,
+            offset=offset,
+        )
+        items = [
+            AssessmentAuthorItemResponse(
+                id=d.id,
+                identifier=d.identifier,
+                version=d.version,
+                title=d.title,
+                description=d.description,
+                assessment_type=d.assessment_type,
+                difficulty=d.difficulty,
+                duration_minutes=d.duration_minutes,
+                status=d.status,
+                task_count=task_count,
+                created_at=d.created_at,
+                updated_at=d.updated_at,
+            )
+            for d, task_count in records
+        ]
+        return items, total
+
+    def get_definition_for_authoring(
+        self, definition_id: uuid.UUID
+    ) -> AssessmentAuthorDetailResponse:
+        """Retrieve full authoring detail for any assessment definition version."""
+        definition = self.definition_repo.get_by_id(definition_id)
+        if not definition:
+            raise AssessmentNotFoundError(
+                f"Assessment definition '{definition_id}' not found."
+            )
+        return self._to_author_detail_response(definition)
+
     def create_definition(
         self, definition_in: AssessmentDefinitionCreate
     ) -> AssessmentDefinition:
@@ -226,6 +290,7 @@ class AssessmentCatalogService:
         Create a new assessment definition in DRAFT status.
         Calculates the appropriate version number (1 for new, max + 1 if previous exist).
         """
+        self._acquire_version_lock(definition_in.identifier)
         max_ver = self.definition_repo.get_max_version(definition_in.identifier)
         next_ver = max_ver + 1
 
@@ -239,21 +304,23 @@ class AssessmentCatalogService:
             duration_minutes=definition_in.duration_minutes,
             status=AssessmentStatus.DRAFT,
         )
-        self.db.add(db_definition)
-        self.db.flush()
-
-        # Add initial tasks if specified
-        for task_in in definition_in.tasks:
-            self._add_task_internal(db_definition, task_in)
-
         try:
+            self.db.add(db_definition)
+            self.db.flush()
+
+            # Add initial tasks if specified
+            for task_in in definition_in.tasks:
+                self._add_task_internal(db_definition, task_in)
+
             self.db.commit()
             self.db.refresh(db_definition)
         except IntegrityError as exc:
             self.db.rollback()
-            raise AssessmentValidationError(
-                f"Failed to persist assessment definition '{definition_in.identifier}': {exc}"
-            ) from exc
+            if self._is_uniqueness_conflict(exc):
+                raise AssessmentConflictError(
+                    f"Failed to persist assessment definition '{definition_in.identifier}': {exc}"
+                ) from exc
+            raise
 
         return db_definition
 
@@ -281,7 +348,7 @@ class AssessmentCatalogService:
             update_dict["assessment_type"] = update_in.assessment_type
         if update_in.difficulty is not None:
             update_dict["difficulty"] = update_in.difficulty
-        if update_in.duration_minutes is not None:
+        if "duration_minutes" in update_in.model_fields_set:
             update_dict["duration_minutes"] = update_in.duration_minutes
 
         return self.definition_repo.update(definition, update_dict)
@@ -307,9 +374,11 @@ class AssessmentCatalogService:
             self.db.refresh(task)
         except IntegrityError as exc:
             self.db.rollback()
-            raise AssessmentValidationError(
-                f"Failed to add task '{task_in.identifier}': {exc}"
-            ) from exc
+            if self._is_uniqueness_conflict(exc):
+                raise AssessmentConflictError(
+                    f"Failed to add task '{task_in.identifier}': {exc}"
+                ) from exc
+            raise
 
         return task
 
@@ -330,6 +399,17 @@ class AssessmentCatalogService:
         if update_in.title is not None:
             update_dict["title"] = update_in.title
         if update_in.order_index is not None:
+            if update_in.order_index != task.order_index:
+                siblings = self.task_repo.list_by_definition(
+                    task.assessment_definition_id
+                )
+                if any(
+                    s.id != task.id and s.order_index == update_in.order_index
+                    for s in siblings
+                ):
+                    raise AssessmentConflictError(
+                        f"Task order index {update_in.order_index} is already used in this definition."
+                    )
             update_dict["order_index"] = update_in.order_index
         if update_in.task_type is not None:
             update_dict["task_type"] = update_in.task_type
@@ -339,20 +419,83 @@ class AssessmentCatalogService:
             update_dict["payload"] = update_in.payload
         if update_in.task_metadata is not None:
             update_dict["task_metadata"] = update_in.task_metadata
-        if update_in.competency_id is not None:
-            # Validate competency exists and is active
-            comp = self.competency_repo.get_by_id(update_in.competency_id)
-            if not comp:
-                raise AssessmentValidationError(
-                    f"Competency with id '{update_in.competency_id}' does not exist."
-                )
-            if not comp.is_active:
-                raise AssessmentValidationError(
-                    f"Competency '{comp.identifier}' is inactive and cannot be assigned to an assessment task."
-                )
-            update_dict["competency_id"] = update_in.competency_id
+        if "competency_id" in update_in.model_fields_set:
+            if update_in.competency_id is None:
+                update_dict["competency_id"] = None
+            else:
+                # Validate competency exists and is active
+                comp = self.competency_repo.get_by_id(update_in.competency_id)
+                if not comp:
+                    raise AssessmentValidationError(
+                        f"Competency with id '{update_in.competency_id}' does not exist."
+                    )
+                if not comp.is_active:
+                    raise AssessmentValidationError(
+                        f"Competency '{comp.identifier}' is inactive and cannot be assigned to an assessment task."
+                    )
+                update_dict["competency_id"] = update_in.competency_id
 
-        return self.task_repo.update(task, update_dict)
+        try:
+            return self.task_repo.update(task, update_dict)
+        except IntegrityError as exc:
+            self.db.rollback()
+            if self._is_uniqueness_conflict(exc):
+                raise AssessmentConflictError(
+                    f"Failed to update task '{task.identifier}': {exc}"
+                ) from exc
+            raise
+
+    def reorder_draft_tasks(
+        self, definition_id: uuid.UUID, task_ids: list[uuid.UUID]
+    ) -> list[AssessmentTask]:
+        """Atomically reorder all tasks in a DRAFT assessment definition."""
+        definition = self.definition_repo.get_by_id(definition_id)
+        if not definition:
+            raise AssessmentNotFoundError(
+                f"Assessment definition '{definition_id}' not found."
+            )
+
+        if definition.status != AssessmentStatus.DRAFT:
+            raise AssessmentImmutableError(
+                f"Assessment version {definition.version} is {definition.status} and immutable. Tasks cannot be reordered."
+            )
+
+        if len(set(task_ids)) != len(task_ids):
+            raise AssessmentValidationError(
+                "Reorder request must not contain duplicate task IDs."
+            )
+
+        existing_by_id = {task.id: task for task in definition.tasks}
+        if set(task_ids) != set(existing_by_id.keys()):
+            raise AssessmentValidationError(
+                "Reorder request must include the exact complete set of tasks in this draft definition."
+            )
+
+        # Shift to non-overlapping positive temporary indices to satisfy
+        # ck_assessment_tasks_order_index_non_negative and uq_assessment_tasks_definition_order.
+        max_existing = max((t.order_index for t in definition.tasks), default=-1)
+        offset_base = max_existing + len(task_ids) + 1
+
+        try:
+            for idx, tid in enumerate(task_ids):
+                existing_by_id[tid].order_index = offset_base + idx
+            self.db.flush()
+
+            for idx, tid in enumerate(task_ids):
+                existing_by_id[tid].order_index = idx
+            self.db.commit()
+        except IntegrityError as exc:
+            self.db.rollback()
+            if self._is_uniqueness_conflict(exc):
+                raise AssessmentConflictError(
+                    f"Failed to reorder tasks for definition '{definition_id}': {exc}"
+                ) from exc
+            raise
+        except Exception:
+            self.db.rollback()
+            raise
+
+        return list(self.task_repo.list_by_definition(definition_id))
 
     def delete_draft_task(self, task_id: uuid.UUID) -> None:
         """Remove a task from a DRAFT assessment definition."""
@@ -504,6 +647,7 @@ class AssessmentCatalogService:
                 f"Source assessment definition '{identifier_or_id}' not found."
             )
 
+        self._acquire_version_lock(source.identifier)
         max_ver = self.definition_repo.get_max_version(source.identifier)
         new_version = max_ver + 1
 
@@ -517,41 +661,103 @@ class AssessmentCatalogService:
             duration_minutes=source.duration_minutes,
             status=AssessmentStatus.DRAFT,
         )
-        self.db.add(new_def)
-        self.db.flush()
-
-        # Clone tasks and their rubrics
-        for t in sorted(source.tasks, key=lambda x: x.order_index):
-            new_task = AssessmentTask(
-                assessment_definition_id=new_def.id,
-                competency_id=t.competency_id,
-                identifier=t.identifier,
-                order_index=t.order_index,
-                task_type=t.task_type,
-                title=t.title,
-                prompt=t.prompt,
-                payload=dict(t.payload) if t.payload else {},
-                task_metadata=dict(t.task_metadata) if t.task_metadata else {},
-            )
-            self.db.add(new_task)
+        try:
+            self.db.add(new_def)
             self.db.flush()
 
-            if t.rubric:
-                new_rubric = EvaluationRubric(
-                    task_id=new_task.id,
-                    evaluation_mode=t.rubric.evaluation_mode,
-                    criteria=[dict(c) for c in (t.rubric.criteria or [])],
-                    rubric_metadata=dict(t.rubric.rubric_metadata or {}),
+            # Clone tasks and their rubrics
+            for t in sorted(source.tasks, key=lambda x: x.order_index):
+                new_task = AssessmentTask(
+                    assessment_definition_id=new_def.id,
+                    competency_id=t.competency_id,
+                    identifier=t.identifier,
+                    order_index=t.order_index,
+                    task_type=t.task_type,
+                    title=t.title,
+                    prompt=t.prompt,
+                    payload=dict(t.payload) if t.payload else {},
+                    task_metadata=dict(t.task_metadata) if t.task_metadata else {},
                 )
-                self.db.add(new_rubric)
+                self.db.add(new_task)
+                self.db.flush()
 
-        self.db.commit()
-        self.db.refresh(new_def)
+                if t.rubric:
+                    new_rubric = EvaluationRubric(
+                        task_id=new_task.id,
+                        evaluation_mode=t.rubric.evaluation_mode,
+                        criteria=[dict(c) for c in (t.rubric.criteria or [])],
+                        rubric_metadata=dict(t.rubric.rubric_metadata or {}),
+                    )
+                    self.db.add(new_rubric)
+
+            self.db.commit()
+            self.db.refresh(new_def)
+        except IntegrityError as exc:
+            self.db.rollback()
+            if self._is_uniqueness_conflict(exc):
+                raise AssessmentConflictError(
+                    f"Failed to create revision for assessment '{source.identifier}': {exc}"
+                ) from exc
+            raise
+
         return new_def
 
     # ==========================================================================
     # Internal Helpers
     # ==========================================================================
+
+    @staticmethod
+    def _version_lock_key(identifier: str) -> int:
+        normalized = identifier.strip()
+        digest = hashlib.sha256(f"assessment_version:{normalized}".encode()).digest()[
+            :8
+        ]
+        return int.from_bytes(digest, byteorder="big", signed=True)
+
+    def _acquire_version_lock(self, identifier: str) -> None:
+        bind = self.db.get_bind()
+        if bind is not None and bind.dialect.name == "postgresql":
+            lock_key = self._version_lock_key(identifier)
+            self.db.execute(
+                text("SELECT pg_advisory_xact_lock(:lock_key)"),
+                {"lock_key": lock_key},
+            )
+
+    @staticmethod
+    def _is_uniqueness_conflict(exc: IntegrityError) -> bool:
+        orig = getattr(exc, "orig", None)
+        diag = getattr(orig, "diag", None)
+        constraint_name = (getattr(diag, "constraint_name", None) or "").lower()
+        if constraint_name in {
+            "uq_assessment_definitions_identifier_version",
+            "uq_assessment_tasks_definition_identifier",
+            "uq_assessment_tasks_definition_order",
+        }:
+            return True
+
+        err_msg = f"{orig or ''} {exc}".lower()
+        if any(
+            name in err_msg
+            for name in (
+                "uq_assessment_definitions_identifier_version",
+                "uq_assessment_tasks_definition_identifier",
+                "uq_assessment_tasks_definition_order",
+            )
+        ):
+            return True
+
+        if "unique constraint failed" in err_msg:
+            if (
+                "assessment_definitions.identifier" in err_msg
+                and "assessment_definitions.version" in err_msg
+            ):
+                return True
+            if "assessment_tasks.assessment_definition_id" in err_msg and (
+                "assessment_tasks.identifier" in err_msg
+                or "assessment_tasks.order_index" in err_msg
+            ):
+                return True
+        return False
 
     def _add_task_internal(
         self,
@@ -574,11 +780,11 @@ class AssessmentCatalogService:
         # Check task identifier collision within this definition
         for existing in definition.tasks:
             if existing.identifier == task_in.identifier:
-                raise AssessmentValidationError(
+                raise AssessmentConflictError(
                     f"Task identifier '{task_in.identifier}' is already used in this definition."
                 )
             if existing.order_index == task_in.order_index:
-                raise AssessmentValidationError(
+                raise AssessmentConflictError(
                     f"Task order index {task_in.order_index} is already used in this definition."
                 )
 
@@ -610,3 +816,61 @@ class AssessmentCatalogService:
             self.db.add(rubric)
 
         return db_task
+
+    def _to_author_task_response(
+        self, task: AssessmentTask
+    ) -> AssessmentTaskAuthorResponse:
+        """Map ORM AssessmentTask to unredacted admin authoring response."""
+        competency_summary: CandidateCompetencySummary | None = None
+        if task.competency:
+            competency_summary = CandidateCompetencySummary(
+                identifier=task.competency.identifier,
+                name=task.competency.name,
+                dimension=task.competency.dimension,
+                skill_canonical_name=(
+                    task.competency.skill.canonical_name
+                    if task.competency.skill
+                    else None
+                ),
+            )
+        rubric_resp = (
+            EvaluationRubricResponse.model_validate(task.rubric)
+            if task.rubric
+            else None
+        )
+        return AssessmentTaskAuthorResponse(
+            id=task.id,
+            assessment_definition_id=task.assessment_definition_id,
+            competency_id=task.competency_id,
+            identifier=task.identifier,
+            order_index=task.order_index,
+            title=task.title,
+            task_type=task.task_type,
+            prompt=task.prompt,
+            payload=dict(task.payload) if task.payload else {},
+            task_metadata=dict(task.task_metadata) if task.task_metadata else {},
+            competency=competency_summary,
+            rubric=rubric_resp,
+            created_at=task.created_at,
+            updated_at=task.updated_at,
+        )
+
+    def _to_author_detail_response(
+        self, definition: AssessmentDefinition
+    ) -> AssessmentAuthorDetailResponse:
+        """Map ORM AssessmentDefinition to unredacted admin authoring detail response."""
+        ordered_tasks = sorted(definition.tasks, key=lambda t: t.order_index)
+        return AssessmentAuthorDetailResponse(
+            id=definition.id,
+            identifier=definition.identifier,
+            version=definition.version,
+            title=definition.title,
+            description=definition.description,
+            assessment_type=definition.assessment_type,
+            difficulty=definition.difficulty,
+            duration_minutes=definition.duration_minutes,
+            status=definition.status,
+            created_at=definition.created_at,
+            updated_at=definition.updated_at,
+            tasks=[self._to_author_task_response(t) for t in ordered_tasks],
+        )

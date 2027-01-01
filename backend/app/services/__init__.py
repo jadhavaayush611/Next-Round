@@ -12,6 +12,7 @@ from app.services.assessment_attempt_service import (
 from app.services.assessment_catalog_service import (
     AssessmentCatalogError,
     AssessmentCatalogService,
+    AssessmentConflictError,
     AssessmentImmutableError,
     AssessmentNotFoundError,
     AssessmentValidationError,
@@ -70,6 +71,7 @@ __all__ = [
     "AssessmentAttemptService",
     "AssessmentCatalogError",
     "AssessmentCatalogService",
+    "AssessmentConflictError",
     "AssessmentImmutableError",
     "AssessmentNotFoundError",
     "AssessmentUnavailableError",

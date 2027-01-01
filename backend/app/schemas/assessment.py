@@ -2,10 +2,11 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.models.assessment_definition import (
     AssessmentDifficulty,
+    AssessmentStatus,
     AssessmentType,
 )
 from app.models.assessment_task import TaskType
@@ -135,6 +136,33 @@ class AssessmentTaskUpdate(BaseModel):
     task_metadata: dict[str, Any] | None = None
     competency_id: uuid.UUID | None = None
 
+    @field_validator("title", "prompt")
+    @classmethod
+    def validate_non_empty_if_present(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        stripped = v.strip()
+        if not stripped:
+            raise ValueError("Field cannot be empty")
+        return stripped
+
+    @model_validator(mode="after")
+    def validate_non_nullable_explicit_fields(self) -> "AssessmentTaskUpdate":
+        for field_name in (
+            "title",
+            "order_index",
+            "task_type",
+            "prompt",
+            "payload",
+            "task_metadata",
+        ):
+            if (
+                field_name in self.model_fields_set
+                and getattr(self, field_name) is None
+            ):
+                raise ValueError(f"{field_name} cannot be null")
+        return self
+
 
 class AssessmentDefinitionCreate(BaseModel):
     """Payload for authoring a new assessment definition in DRAFT status."""
@@ -168,6 +196,121 @@ class AssessmentDefinitionUpdate(BaseModel):
     assessment_type: AssessmentType | None = None
     difficulty: AssessmentDifficulty | None = None
     duration_minutes: int | None = Field(default=None, gt=0)
+
+    @field_validator("title", "description")
+    @classmethod
+    def validate_non_empty_if_present(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        stripped = v.strip()
+        if not stripped:
+            raise ValueError("Field cannot be empty")
+        return stripped
+
+    @model_validator(mode="after")
+    def validate_non_nullable_explicit_fields(self) -> "AssessmentDefinitionUpdate":
+        for field_name in ("title", "description", "assessment_type", "difficulty"):
+            if (
+                field_name in self.model_fields_set
+                and getattr(self, field_name) is None
+            ):
+                raise ValueError(f"{field_name} cannot be null")
+        return self
+
+
+class AssessmentTaskReorderRequest(BaseModel):
+    """Payload for atomically reordering all tasks in a DRAFT assessment definition."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    task_ids: list[uuid.UUID] = Field(..., min_length=1)
+
+    @field_validator("task_ids")
+    @classmethod
+    def validate_unique_task_ids(cls, v: list[uuid.UUID]) -> list[uuid.UUID]:
+        if len(set(v)) != len(v):
+            raise ValueError("task_ids must not contain duplicates")
+        return v
+
+
+class AssessmentTaskAuthorResponse(BaseModel):
+    """Admin authoring representation of an AssessmentTask, including its private rubric."""
+
+    id: uuid.UUID
+    assessment_definition_id: uuid.UUID
+    competency_id: uuid.UUID | None
+    identifier: str
+    order_index: int
+    title: str
+    task_type: TaskType
+    prompt: str
+    payload: dict[str, Any]
+    task_metadata: dict[str, Any]
+    competency: "CandidateCompetencySummary | None" = None
+    rubric: EvaluationRubricResponse | None = None
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+    @field_validator("created_at", "updated_at", mode="after")
+    @classmethod
+    def ensure_utc(cls, v: datetime) -> datetime:
+        if v.tzinfo is None:
+            return v.replace(tzinfo=UTC)
+        return v.astimezone(UTC)
+
+
+class AssessmentAuthorItemResponse(BaseModel):
+    """Admin authoring catalog summary card for any assessment version."""
+
+    id: uuid.UUID
+    identifier: str
+    version: int
+    title: str
+    description: str
+    assessment_type: AssessmentType
+    difficulty: AssessmentDifficulty
+    duration_minutes: int | None
+    status: AssessmentStatus
+    task_count: int
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+    @field_validator("created_at", "updated_at", mode="after")
+    @classmethod
+    def ensure_utc(cls, v: datetime) -> datetime:
+        if v.tzinfo is None:
+            return v.replace(tzinfo=UTC)
+        return v.astimezone(UTC)
+
+
+class AssessmentAuthorDetailResponse(BaseModel):
+    """Admin authoring detail representation including all tasks and evaluation rubrics."""
+
+    id: uuid.UUID
+    identifier: str
+    version: int
+    title: str
+    description: str
+    assessment_type: AssessmentType
+    difficulty: AssessmentDifficulty
+    duration_minutes: int | None
+    status: AssessmentStatus
+    created_at: datetime
+    updated_at: datetime
+    tasks: list[AssessmentTaskAuthorResponse]
+
+    model_config = ConfigDict(from_attributes=True)
+
+    @field_validator("created_at", "updated_at", mode="after")
+    @classmethod
+    def ensure_utc(cls, v: datetime) -> datetime:
+        if v.tzinfo is None:
+            return v.replace(tzinfo=UTC)
+        return v.astimezone(UTC)
 
 
 # ==============================================================================

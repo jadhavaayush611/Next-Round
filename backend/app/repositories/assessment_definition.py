@@ -220,6 +220,88 @@ class AssessmentDefinitionRepository(BaseRepository[AssessmentDefinition]):
         ]
         return rows, total
 
+    def list_all_with_task_counts(
+        self,
+        identifier: str | None = None,
+        status: AssessmentStatus | None = None,
+        assessment_type: AssessmentType | None = None,
+        difficulty: AssessmentDifficulty | None = None,
+        skill_id: uuid.UUID | None = None,
+        search: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[tuple[AssessmentDefinition, int]], int]:
+        """
+        List all assessment definition versions (DRAFT, PUBLISHED, DEPRECATED) with
+        grouped task counts for admin authoring, without loading full task/rubric graphs.
+        """
+        base_stmt = select(self.model)
+        if identifier is not None:
+            stripped_ident = identifier.strip()
+            if stripped_ident:
+                base_stmt = base_stmt.where(self.model.identifier == stripped_ident)
+        if status is not None:
+            base_stmt = base_stmt.where(self.model.status == status)
+        if assessment_type is not None:
+            base_stmt = base_stmt.where(self.model.assessment_type == assessment_type)
+        if difficulty is not None:
+            base_stmt = base_stmt.where(self.model.difficulty == difficulty)
+        if skill_id is not None:
+            base_stmt = base_stmt.where(
+                self.model.tasks.any(
+                    AssessmentTask.competency.has(Competency.skill_id == skill_id)
+                )
+            )
+        if search:
+            stripped_search = search.strip()
+            if stripped_search:
+                pattern = f"%{stripped_search}%"
+                base_stmt = base_stmt.where(
+                    or_(
+                        self.model.identifier.ilike(pattern),
+                        self.model.title.ilike(pattern),
+                        self.model.description.ilike(pattern),
+                    )
+                )
+
+        count_stmt = select(func.count()).select_from(base_stmt.subquery())
+        total = self.db.execute(count_stmt).scalar() or 0
+
+        task_count_subq = (
+            select(
+                AssessmentTask.assessment_definition_id.label("def_id"),
+                func.count(AssessmentTask.id).label("task_count"),
+            )
+            .group_by(AssessmentTask.assessment_definition_id)
+            .subquery()
+        )
+
+        filtered_ids_subq = base_stmt.with_only_columns(self.model.id).subquery()
+        rows_stmt = (
+            select(
+                self.model,
+                func.coalesce(task_count_subq.c.task_count, 0).label("task_count"),
+            )
+            .outerjoin(
+                task_count_subq,
+                task_count_subq.c.def_id == self.model.id,
+            )
+            .where(self.model.id.in_(select(filtered_ids_subq.c.id)))
+            .order_by(
+                self.model.identifier.asc(),
+                self.model.version.desc(),
+                self.model.id.asc(),
+            )
+            .offset(offset)
+            .limit(limit)
+        )
+
+        rows = [
+            (definition, int(task_count))
+            for definition, task_count in self.db.execute(rows_stmt).all()
+        ]
+        return rows, total
+
     def list_latest_published_for_skills(
         self, skill_ids: set[uuid.UUID]
     ) -> Sequence[AssessmentDefinition]:
