@@ -82,3 +82,52 @@ def test_storage_enforces_max_size_limit(tmp_path: Path) -> None:
         )
 
     assert storage.file_exists(storage_key) is False
+
+
+@pytest.mark.parametrize(
+    "invalid_key",
+    [
+        # Nested and mixed-separator traversal
+        "users\\..\\..\\escaped.pdf",
+        "users/..\\\\../secret.txt",
+        "a\\b\\..\\..\\..\\x",
+        # Leading slash and backslash paths
+        "/etc/passwd",
+        "\\windows\\system32\\calc.exe",
+        # Windows drive-letter and UNC paths
+        "C:\\secret.txt",
+        "C:secret.txt",
+        "\\\\server\\share\\file.pdf",
+        "//server/share/file.pdf",
+        # Empty, whitespace-only, and dot-only keys
+        "",
+        "   ",
+        ".",
+        "./",
+        # Null-byte keys
+        "users/123/resume.pdf\x00.txt",
+    ],
+)
+def test_storage_rejects_cross_platform_invalid_keys(
+    tmp_path: Path, invalid_key: str
+) -> None:
+    storage = LocalStorageService(root_dir=tmp_path)
+    with pytest.raises(StoragePathTraversalError):
+        storage.resolve_path(invalid_key)
+
+
+def test_storage_rejects_symlink_escape(tmp_path: Path) -> None:
+    root_dir = tmp_path / "storage"
+    root_dir.mkdir()
+    outside_file = tmp_path / "outside.txt"
+    outside_file.write_text("secret", encoding="utf-8")
+
+    symlink_path = root_dir / "escape.txt"
+    try:
+        symlink_path.symlink_to(outside_file)
+    except OSError:
+        pytest.skip("Symlink creation is not permitted in this environment.")
+
+    storage = LocalStorageService(root_dir=root_dir)
+    with pytest.raises(StoragePathTraversalError):
+        storage.resolve_path("escape.txt")

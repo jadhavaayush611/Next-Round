@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import BinaryIO
 
 from app.config.settings import settings
@@ -76,17 +76,31 @@ class LocalStorageService(BaseStorageService):
         self.root_path = Path(root_dir or settings.STORAGE_LOCAL_ROOT).resolve()
 
     def resolve_path(self, storage_key: str) -> Path:
-        # Strip leading slashes to prevent absolute path escapes
-        clean_key = storage_key.lstrip("/\\")
-        target_path = (self.root_path / clean_key).resolve()
+        def _invalid_key() -> StoragePathTraversalError:
+            return StoragePathTraversalError(
+                f"Storage key '{storage_key}' attempts path traversal outside storage root."
+            )
 
-        # Path traversal verification
+        if not storage_key or not storage_key.strip() or "\x00" in storage_key:
+            raise _invalid_key()
+
+        if storage_key.startswith(("/", "\\")) or PureWindowsPath(storage_key).drive:
+            raise _invalid_key()
+
+        normalized_key = storage_key.replace("\\", "/")
+        posix_path = PurePosixPath(normalized_key)
+        if posix_path.is_absolute() or not posix_path.parts or ".." in posix_path.parts:
+            raise _invalid_key()
+
+        target_path = (self.root_path / posix_path).resolve()
         try:
             target_path.relative_to(self.root_path)
         except ValueError:
-            raise StoragePathTraversalError(
-                f"Storage key '{storage_key}' attempts path traversal outside storage root."
-            ) from None
+            raise _invalid_key() from None
+
+        if target_path == self.root_path:
+            raise _invalid_key()
+
         return target_path
 
     def save_file(
