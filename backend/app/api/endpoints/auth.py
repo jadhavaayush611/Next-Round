@@ -2,6 +2,11 @@ from fastapi import APIRouter, Depends, status
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
 
+from app.core.rate_limit import (
+    enforce_login_rate_limit,
+    enforce_refresh_rate_limit,
+    enforce_register_rate_limit,
+)
 from app.db.session import get_db
 from app.dependencies.auth import get_current_user
 from app.models.user import User
@@ -13,7 +18,10 @@ router = APIRouter()
 
 
 @router.post(
-    "/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED
+    "/register",
+    response_model=UserResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(enforce_register_rate_limit)],
 )
 def register(user_in: UserCreate, db: Session = Depends(get_db)) -> UserResponse:
     """
@@ -25,7 +33,11 @@ def register(user_in: UserCreate, db: Session = Depends(get_db)) -> UserResponse
     return UserResponse.model_validate(user)
 
 
-@router.post("/login", response_model=Token)
+@router.post(
+    "/login",
+    response_model=Token,
+    dependencies=[Depends(enforce_login_rate_limit)],
+)
 def login(
     form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)
 ) -> Token:
@@ -41,6 +53,7 @@ def login(
     "/refresh",
     response_model=Token,
     status_code=status.HTTP_200_OK,
+    dependencies=[Depends(enforce_refresh_rate_limit)],
 )
 def refresh_token(payload: RefreshTokenRequest, db: Session = Depends(get_db)) -> Token:
     """Exchange a valid opaque refresh token for a rotated access/refresh token pair."""

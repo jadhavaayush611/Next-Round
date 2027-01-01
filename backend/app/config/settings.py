@@ -69,6 +69,17 @@ class Settings(BaseSettings):
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
     REFRESH_TOKEN_EXPIRE_DAYS: int = 30
 
+    # Auth Rate Limiting (Phase 7.3B)
+    AUTH_RATE_LIMIT_ENABLED: bool = True
+    AUTH_RATE_LIMIT_WINDOW_SECONDS: int = 60
+    AUTH_LOGIN_IP_MAX_ATTEMPTS: int = 20
+    AUTH_LOGIN_ACCOUNT_MAX_ATTEMPTS: int = 10
+    AUTH_REGISTER_IP_MAX_ATTEMPTS: int = 10
+    AUTH_REFRESH_IP_MAX_ATTEMPTS: int = 30
+    AUTH_REFRESH_TOKEN_MAX_ATTEMPTS: int = 15
+    TRUST_PROXY_HEADERS: bool = False
+    TRUSTED_PROXY_COUNT: int = 1
+
     # Storage & Uploads
     STORAGE_LOCAL_ROOT: str = "uploads"
     MAX_UPLOAD_SIZE_BYTES: int = 5 * 1024 * 1024  # 5 MB
@@ -147,6 +158,22 @@ class Settings(BaseSettings):
             raise ValueError(
                 "EVALUATION_WORKER_REAP_INTERVAL_SECONDS must be strictly positive."
             )
+        return self
+
+    @model_validator(mode="after")
+    def validate_rate_limit_settings(self) -> "Settings":
+        if self.AUTH_RATE_LIMIT_WINDOW_SECONDS <= 0:
+            raise ValueError("AUTH_RATE_LIMIT_WINDOW_SECONDS must be positive.")
+        for field_name in (
+            "AUTH_LOGIN_IP_MAX_ATTEMPTS",
+            "AUTH_LOGIN_ACCOUNT_MAX_ATTEMPTS",
+            "AUTH_REGISTER_IP_MAX_ATTEMPTS",
+            "AUTH_REFRESH_IP_MAX_ATTEMPTS",
+            "AUTH_REFRESH_TOKEN_MAX_ATTEMPTS",
+            "TRUSTED_PROXY_COUNT",
+        ):
+            if getattr(self, field_name) <= 0:
+                raise ValueError(f"{field_name} must be positive.")
         return self
 
     @model_validator(mode="after")

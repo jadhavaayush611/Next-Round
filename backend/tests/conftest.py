@@ -13,6 +13,7 @@ from sqlalchemy import create_engine  # noqa: E402
 from sqlalchemy.orm import Session, sessionmaker  # noqa: E402
 from sqlalchemy.pool import StaticPool  # noqa: E402
 
+from app.core.rate_limit import auth_rate_limiter  # noqa: E402
 from app.db.session import Base, get_db  # noqa: E402
 from main import app  # noqa: E402
 
@@ -32,6 +33,13 @@ def create_test_db() -> Generator[None, None, None]:
     Base.metadata.create_all(bind=engine)
     yield
     Base.metadata.drop_all(bind=engine)
+
+
+@pytest.fixture(scope="function", autouse=True)
+def reset_auth_rate_limiter() -> Generator[None, None, None]:
+    auth_rate_limiter.reset()
+    yield
+    auth_rate_limiter.reset()
 
 
 @pytest.fixture(scope="function")
