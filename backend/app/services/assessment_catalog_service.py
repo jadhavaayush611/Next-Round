@@ -817,7 +817,7 @@ class AssessmentCatalogService:
 
         return db_task
 
-    def _to_author_task_response(
+    def to_author_task_response(
         self, task: AssessmentTask
     ) -> AssessmentTaskAuthorResponse:
         """Map ORM AssessmentTask to unredacted admin authoring response."""
@@ -872,5 +872,5 @@ class AssessmentCatalogService:
             status=definition.status,
             created_at=definition.created_at,
             updated_at=definition.updated_at,
-            tasks=[self._to_author_task_response(t) for t in ordered_tasks],
+            tasks=[self.to_author_task_response(t) for t in ordered_tasks],
         )

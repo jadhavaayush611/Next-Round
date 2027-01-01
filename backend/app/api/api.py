@@ -3,6 +3,7 @@ from fastapi import APIRouter
 from app.api.endpoints import (
     assessment_attempts,
     assessments,
+    assessments_authoring,
     auth,
     candidate_claims,
     candidate_disciplines,
@@ -78,6 +79,13 @@ api_router.include_router(
 # Evidence Source Foundation
 api_router.include_router(
     evidence_sources.router, prefix="/evidence-sources", tags=["evidence-sources"]
+)
+
+# Assessment Authoring (Mounted BEFORE assessments to prevent route shadowing)
+api_router.include_router(
+    assessments_authoring.router,
+    prefix="/assessments/authoring",
+    tags=["assessments-authoring"],
 )
 
 # Assessment Attempt Foundation (Mounted BEFORE assessments to prevent route shadowing)
