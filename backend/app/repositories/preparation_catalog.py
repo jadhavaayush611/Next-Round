@@ -281,12 +281,12 @@ class PreparationCatalogRepository:
         ts_rows = self.db.execute(ts_stmt).all()
 
         topic_mappings: list[SkillTopicMappingRow] = []
-        for row in ts_rows:
-            topic_ids_set.add(row.topic_id)
+        for skill_id, topic_id in ts_rows:
+            topic_ids_set.add(topic_id)
             topic_mappings.append(
                 SkillTopicMappingRow(
-                    skill_id=row.skill_id,
-                    topic_id=row.topic_id,
+                    skill_id=skill_id,
+                    topic_id=topic_id,
                 )
             )
 

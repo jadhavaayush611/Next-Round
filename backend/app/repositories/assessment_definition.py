@@ -1,7 +1,7 @@
 import uuid
 from collections.abc import Sequence
 
-from sqlalchemy import Select, func, or_, select
+from sqlalchemy import ColumnElement, Subquery, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.models.assessment_definition import (
@@ -80,53 +80,48 @@ class AssessmentDefinitionRepository(BaseRepository[AssessmentDefinition]):
         res = self.db.execute(stmt).scalar()
         return res if res is not None else 0
 
-    def _latest_published_filtered_stmt(
+    def _latest_published_subquery(self) -> Subquery:
+        """Build subquery selecting each identifier's latest published version."""
+        return (
+            select(
+                AssessmentDefinition.identifier.label("sub_identifier"),
+                func.max(AssessmentDefinition.version).label("max_version"),
+            )
+            .where(AssessmentDefinition.status == AssessmentStatus.PUBLISHED)
+            .group_by(AssessmentDefinition.identifier)
+            .subquery()
+        )
+
+    def _latest_published_filter_clauses(
         self,
         assessment_type: AssessmentType | None = None,
         difficulty: AssessmentDifficulty | None = None,
         skill_id: uuid.UUID | None = None,
         search: str | None = None,
-    ) -> Select[tuple[AssessmentDefinition]]:
-        """Build the filtered latest-published AssessmentDefinition base query."""
-        subq = (
-            select(
-                self.model.identifier.label("sub_identifier"),
-                func.max(self.model.version).label("max_version"),
-            )
-            .where(self.model.status == AssessmentStatus.PUBLISHED)
-            .group_by(self.model.identifier)
-            .subquery()
-        )
-
-        stmt = (
-            select(self.model)
-            .join(
-                subq,
-                (self.model.identifier == subq.c.sub_identifier)
-                & (self.model.version == subq.c.max_version),
-            )
-            .where(self.model.status == AssessmentStatus.PUBLISHED)
-        )
-
+    ) -> list[ColumnElement[bool]]:
+        """Build filtered latest-published AssessmentDefinition WHERE clauses."""
+        clauses: list[ColumnElement[bool]] = [
+            AssessmentDefinition.status == AssessmentStatus.PUBLISHED
+        ]
         if assessment_type is not None:
-            stmt = stmt.where(self.model.assessment_type == assessment_type)
+            clauses.append(AssessmentDefinition.assessment_type == assessment_type)
         if difficulty is not None:
-            stmt = stmt.where(self.model.difficulty == difficulty)
+            clauses.append(AssessmentDefinition.difficulty == difficulty)
         if skill_id is not None:
-            stmt = stmt.where(
-                self.model.tasks.any(
+            clauses.append(
+                AssessmentDefinition.tasks.any(
                     AssessmentTask.competency.has(Competency.skill_id == skill_id)
                 )
             )
         if search:
             pattern = f"%{search.strip()}%"
-            stmt = stmt.where(
+            clauses.append(
                 or_(
-                    self.model.title.ilike(pattern),
-                    self.model.description.ilike(pattern),
+                    AssessmentDefinition.title.ilike(pattern),
+                    AssessmentDefinition.description.ilike(pattern),
                 )
             )
-        return stmt
+        return clauses
 
     def list_latest_published(
         self,
@@ -142,23 +137,36 @@ class AssessmentDefinitionRepository(BaseRepository[AssessmentDefinition]):
         Guarantees that multiple historical versions of the same assessment are never duplicated.
         Returns (items, total_count).
         """
-        stmt = self._latest_published_filtered_stmt(
+        subq = self._latest_published_subquery()
+        clauses = self._latest_published_filter_clauses(
             assessment_type=assessment_type,
             difficulty=difficulty,
             skill_id=skill_id,
             search=search,
         )
+        stmt = (
+            select(AssessmentDefinition)
+            .join(
+                subq,
+                (AssessmentDefinition.identifier == subq.c.sub_identifier)
+                & (AssessmentDefinition.version == subq.c.max_version),
+            )
+            .where(*clauses)
+        )
 
         count_stmt = select(func.count()).select_from(stmt.subquery())
-        total = self.db.execute(count_stmt).scalar() or 0
+        total = int(self.db.execute(count_stmt).scalar() or 0)
 
         stmt = (
             stmt.options(
-                selectinload(self.model.tasks)
+                selectinload(AssessmentDefinition.tasks)
                 .selectinload(AssessmentTask.competency)
                 .selectinload(Competency.skill),
             )
-            .order_by(self.model.title.asc(), self.model.identifier.asc())
+            .order_by(
+                AssessmentDefinition.title.asc(),
+                AssessmentDefinition.identifier.asc(),
+            )
             .offset(offset)
             .limit(limit)
         )
@@ -179,11 +187,21 @@ class AssessmentDefinitionRepository(BaseRepository[AssessmentDefinition]):
         List latest published assessments with grouped task counts without loading
         full task, competency, or skill graphs.
         """
-        base_stmt = self._latest_published_filtered_stmt(
+        subq = self._latest_published_subquery()
+        clauses = self._latest_published_filter_clauses(
             assessment_type=assessment_type,
             difficulty=difficulty,
             skill_id=skill_id,
             search=search,
+        )
+        base_stmt = (
+            select(AssessmentDefinition)
+            .join(
+                subq,
+                (AssessmentDefinition.identifier == subq.c.sub_identifier)
+                & (AssessmentDefinition.version == subq.c.max_version),
+            )
+            .where(*clauses)
         )
 
         count_stmt = select(func.count()).select_from(base_stmt.subquery())
