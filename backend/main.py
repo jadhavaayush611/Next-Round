@@ -1,16 +1,21 @@
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from loguru import logger
+from sqlalchemy import text
+from sqlalchemy.orm import Session
 
 from app.api.api import api_router
 from app.config.settings import settings
 from app.core.logging import setup_logging
-from app.db.session import SessionLocal
+from app.db.session import SessionLocal, get_db
 from app.middleware.logging_middleware import LoggingMiddleware
 from app.workers import EvaluationWorker
+
+_DEV_TEST_ENVIRONMENTS = frozenset({"development", "dev", "local", "test", "testing"})
 
 # Initialize logging system using loguru interceptors
 setup_logging()
@@ -27,6 +32,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 "Evaluation worker already running in this application process; skipping duplicate startup."
             )
         else:
+            if settings.ENVIRONMENT.strip().lower() not in _DEV_TEST_ENVIRONMENTS:
+                logger.warning(
+                    "Embedded EvaluationWorker is enabled in non-development environment; "
+                    "prefer running the standalone worker process ('python -m app.workers')."
+                )
             logger.info("Starting background evaluation worker via FastAPI lifespan...")
             session_factory = getattr(app.state, "db_session_factory", SessionLocal)
             worker = EvaluationWorker(
@@ -82,6 +92,57 @@ app.include_router(api_router, prefix=settings.API_V1_STR)
 def healthcheck() -> dict[str, str]:
     """Basic healthcheck endpoint to verify FastAPI online status."""
     return {"status": "ok", "project": settings.PROJECT_NAME}
+
+
+@app.get("/health/live", tags=["healthcheck"])
+def liveness() -> dict[str, str]:
+    """Process liveness probe."""
+    return {"status": "ok"}
+
+
+@app.get("/health/ready", tags=["healthcheck"])
+def readiness(db: Session = Depends(get_db)) -> JSONResponse:
+    """Readiness probe verifying database connectivity and embedded worker state (if enabled)."""
+    worker_enabled = settings.EVALUATION_WORKER_ENABLED
+    embedded_worker = getattr(app.state, "evaluation_worker", None)
+    if not worker_enabled:
+        worker_state = "external_or_disabled"
+    elif embedded_worker is not None and embedded_worker.is_running:
+        worker_state = "running"
+    else:
+        worker_state = "stopped"
+
+    try:
+        db.execute(text("SELECT 1"))
+    except Exception:
+        logger.exception("Readiness check failed during database probe.")
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={
+                "status": "unready",
+                "database": "unavailable",
+                "worker": worker_state,
+            },
+        )
+
+    if worker_enabled and worker_state != "running":
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={
+                "status": "unready",
+                "database": "ok",
+                "worker": worker_state,
+            },
+        )
+
+    return JSONResponse(
+        status_code=status.HTTP_200_OK,
+        content={
+            "status": "ok",
+            "database": "ok",
+            "worker": worker_state,
+        },
+    )
 
 
 if __name__ == "__main__":

@@ -741,7 +741,11 @@ def test_reject_non_json_and_non_finite_values(db: Session) -> None:
             attempt_id=attempt.id,
             task_id=coding_task.id,
             user_id=user.id,
-            submission_payload={"code": "pass", "language": "python", "nan": float("nan")},  # type: ignore[dict-item]
+            submission_payload={
+                "code": "pass",
+                "language": "python",
+                "nan": float("nan"),
+            },  # type: ignore[dict-item]
             expected_revision=1,
         )
 

@@ -4,6 +4,17 @@ from typing import Any
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+_DEFAULT_DEV_JWT_SECRET = "dev_secret_key_change_in_production_123456789"
+_KNOWN_PLACEHOLDER_JWT_SECRETS = frozenset(
+    {
+        _DEFAULT_DEV_JWT_SECRET,
+        "change_me_in_production_jwt_secret_key_123456789",
+        "88af2db432a13b6329ad4f828a2a8909477b73cdb6c31bf094a4c519280d5d1c",
+    }
+)
+_DEV_TEST_ENVIRONMENTS = frozenset({"development", "dev", "local", "test", "testing"})
+_MIN_PROD_JWT_SECRET_LENGTH = 32
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -81,6 +92,25 @@ class Settings(BaseSettings):
     EVALUATION_WORKER_SHUTDOWN_TIMEOUT_SECONDS: float = 10.0
     EVALUATION_WORKER_BACKOFF_BASE_SECONDS: int = 5
     EVALUATION_WORKER_REAP_INTERVAL_SECONDS: float = 60.0
+
+    @model_validator(mode="after")
+    def validate_jwt_security(self) -> "Settings":
+        secret = self.JWT_SECRET.strip()
+        if not secret:
+            raise ValueError("JWT_SECRET must not be empty.")
+        env = self.ENVIRONMENT.strip().lower()
+        if env not in _DEV_TEST_ENVIRONMENTS:
+            if secret in _KNOWN_PLACEHOLDER_JWT_SECRETS:
+                raise ValueError(
+                    "JWT_SECRET must not use a default or example placeholder outside "
+                    "development/test environments."
+                )
+            if len(secret) < _MIN_PROD_JWT_SECRET_LENGTH:
+                raise ValueError(
+                    f"JWT_SECRET must be at least {_MIN_PROD_JWT_SECRET_LENGTH} characters "
+                    "outside development/test environments."
+                )
+        return self
 
     @model_validator(mode="after")
     def validate_evaluation_worker_settings(self) -> "Settings":

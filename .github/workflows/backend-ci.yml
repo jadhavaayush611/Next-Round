@@ -15,6 +15,21 @@ on:
 jobs:
   backend-test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: nextround_user
+          POSTGRES_PASSWORD: nextround_password
+          POSTGRES_DB: nextround_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U nextround_user -d nextround_db"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
     defaults:
       run:
         working-directory: backend
@@ -35,8 +50,8 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
 
-      - name: Format Checks
-        run: black --check app tests
+      - name: Format Checks (Ruff)
+        run: ruff format --check app tests
 
       - name: Lint Checks (Ruff)
         run: ruff check app tests
@@ -44,5 +59,7 @@ jobs:
       - name: Type Checks (Mypy)
         run: mypy app
 
-      - name: Run Tests (Pytest)
-        run: pytest tests
+      - name: Run Tests (Pytest + PostgreSQL)
+        env:
+          TEST_POSTGRES_URL: postgresql+psycopg://nextround_user:nextround_password@localhost:5432/nextround_db
+        run: pytest tests -rs

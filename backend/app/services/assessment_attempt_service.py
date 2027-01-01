@@ -958,8 +958,9 @@ class AssessmentAttemptService:
         """
         # 1. Derive actual task evaluation mode from rubric/task definition
         eval_mode = EvaluationMode.AUTOMATED
-        if getattr(task, "rubric", None) and task.rubric.evaluation_mode:
-            eval_mode = task.rubric.evaluation_mode
+        rubric = task.rubric
+        if rubric is not None and rubric.evaluation_mode:
+            eval_mode = rubric.evaluation_mode
 
         # 2. Derive participation status from task submission
         submission = next(
@@ -1254,7 +1255,8 @@ class AssessmentAttemptService:
                         )
 
         is_overall_final = (
-            is_lifecycle_consistent
+            latest_run is not None
+            and is_lifecycle_consistent
             and latest_run.status == EvaluationRunStatus.COMPLETED
             and evaluated_tasks == len(sorted_tasks)
             and len(sorted_tasks) > 0

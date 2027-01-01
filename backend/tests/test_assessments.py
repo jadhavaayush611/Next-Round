@@ -324,7 +324,7 @@ def test_published_assessment_immutability(
                     task_metadata={"lang": "python"},
                     competency_id=test_competency.id,
                     rubric=EvaluationRubricCreate(
-                        evaluation_mode=EvaluationMode.AUTOMATED,
+                        evaluation_mode=EvaluationMode.RUBRIC_MANUAL,
                         criteria=[
                             RubricCriterionSchema(
                                 criterion_id="crit-1",
@@ -486,7 +486,7 @@ def test_publication_requires_tasks_and_rubrics(db: Session) -> None:
     service.set_task_rubric(
         task.id,
         EvaluationRubricCreate(
-            evaluation_mode=EvaluationMode.AUTOMATED,
+            evaluation_mode=EvaluationMode.RUBRIC_MANUAL,
             criteria=[
                 RubricCriterionSchema(
                     criterion_id="c1",
@@ -540,7 +540,7 @@ def test_list_assessments_excludes_draft_and_deprecated(
                     task_type=TaskType.CODING,
                     prompt="Draft prompt.",
                     rubric=EvaluationRubricCreate(
-                        evaluation_mode=EvaluationMode.AUTOMATED,
+                        evaluation_mode=EvaluationMode.RUBRIC_MANUAL,
                         criteria=[
                             RubricCriterionSchema(
                                 criterion_id="c",
@@ -603,7 +603,7 @@ def test_list_assessments_excludes_draft_and_deprecated(
                     task_type=TaskType.CODING,
                     prompt="Live prompt.",
                     rubric=EvaluationRubricCreate(
-                        evaluation_mode=EvaluationMode.AUTOMATED,
+                        evaluation_mode=EvaluationMode.RUBRIC_MANUAL,
                         criteria=[
                             RubricCriterionSchema(
                                 criterion_id="c",
@@ -652,7 +652,7 @@ def test_list_assessments_resolves_to_latest_published_version(
                     task_type=TaskType.CODING,
                     prompt="Prompt",
                     rubric=EvaluationRubricCreate(
-                        evaluation_mode=EvaluationMode.AUTOMATED,
+                        evaluation_mode=EvaluationMode.RUBRIC_MANUAL,
                         criteria=[
                             RubricCriterionSchema(
                                 criterion_id="c", name="N", description="D"
@@ -717,7 +717,7 @@ def test_candidate_detail_never_exposes_rubrics_or_hidden_answers(
                     },
                     competency_id=test_competency.id,
                     rubric=EvaluationRubricCreate(
-                        evaluation_mode=EvaluationMode.AUTOMATED,
+                        evaluation_mode=EvaluationMode.RUBRIC_MANUAL,
                         criteria=[
                             RubricCriterionSchema(
                                 criterion_id="sql_injection_defense",
@@ -844,7 +844,7 @@ def test_assessment_catalog_filtering_and_pagination(
                         prompt="Do task",
                         competency_id=test_competency.id if idx == 0 else None,
                         rubric=EvaluationRubricCreate(
-                            evaluation_mode=EvaluationMode.AUTOMATED,
+                            evaluation_mode=EvaluationMode.RUBRIC_MANUAL,
                             criteria=[
                                 RubricCriterionSchema(
                                     criterion_id="c",
@@ -1106,7 +1106,7 @@ def test_candidate_task_payload_scrubs_nested_and_unexpected_fields(
                     },
                     competency_id=test_competency.id,
                     rubric=EvaluationRubricCreate(
-                        evaluation_mode=EvaluationMode.AUTOMATED,
+                        evaluation_mode=EvaluationMode.RUBRIC_MANUAL,
                         criteria=[
                             RubricCriterionSchema(
                                 criterion_id="crit-1",
@@ -1256,7 +1256,7 @@ def test_deactivating_competency_referenced_by_published_assessment_rejected(
                     prompt="Implement solution",
                     competency_id=test_competency.id,
                     rubric=EvaluationRubricCreate(
-                        evaluation_mode=EvaluationMode.AUTOMATED,
+                        evaluation_mode=EvaluationMode.RUBRIC_MANUAL,
                         criteria=[
                             RubricCriterionSchema(
                                 criterion_id="c1",
@@ -1332,7 +1332,7 @@ def test_publishing_draft_after_competency_deactivated_rejected(
                     prompt="Solve problem",
                     competency_id=active_comp.id,
                     rubric=EvaluationRubricCreate(
-                        evaluation_mode=EvaluationMode.AUTOMATED,
+                        evaluation_mode=EvaluationMode.RUBRIC_MANUAL,
                         criteria=[
                             RubricCriterionSchema(
                                 criterion_id="c1",

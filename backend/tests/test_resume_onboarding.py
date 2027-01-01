@@ -1,4 +1,3 @@
-import os
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
@@ -6,7 +5,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -1314,16 +1313,10 @@ def test_api_onboarding_preview_and_confirm_endpoints(
     assert confirm_body["created_skill_evidence_count"] == 1
 
 
-def test_postgresql_confirm_onboarding_concurrency() -> None:
-    db_url = os.environ.get("DATABASE_URL", "")
-    if not db_url.startswith("postgresql"):
-        pytest.skip(
-            "PostgreSQL concurrency test requires a live PostgreSQL DATABASE_URL."
-        )
-
-    engine = create_engine(db_url)
-    session_local = sessionmaker(bind=engine)
-    setup_db = session_local()
+def test_postgresql_confirm_onboarding_concurrency(
+    postgres_session_factory: sessionmaker[Session],
+) -> None:
+    setup_db = postgres_session_factory()
     user_id: uuid.UUID | None = None
     skill_id: uuid.UUID | None = None
     resume_id: uuid.UUID | None = None
@@ -1357,7 +1350,7 @@ def test_postgresql_confirm_onboarding_concurrency() -> None:
         setup_db.close()
 
     def _worker() -> tuple[int, int]:
-        wdb = session_local()
+        wdb = postgres_session_factory()
         try:
             u = wdb.get(User, user_id)
             assert u is not None

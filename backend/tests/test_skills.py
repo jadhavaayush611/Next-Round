@@ -506,9 +506,9 @@ def test_seed_catalog_has_no_internal_collisions() -> None:
 
     for entry in SEED_SKILLS:
         canon_norm = normalize_skill_name(entry["canonical_name"])
-        assert (
-            canon_norm not in canonical_names
-        ), f"Duplicate canonical name in SEED_SKILLS: {entry['canonical_name']}"
+        assert canon_norm not in canonical_names, (
+            f"Duplicate canonical name in SEED_SKILLS: {entry['canonical_name']}"
+        )
         canonical_names.add(canon_norm)
 
     for entry in SEED_SKILLS:
@@ -516,15 +516,15 @@ def test_seed_catalog_has_no_internal_collisions() -> None:
         canon_norm = normalize_skill_name(canon)
         for alias in entry["aliases"]:
             alias_norm = normalize_skill_name(alias)
-            assert (
-                alias_norm != canon_norm
-            ), f"Alias '{alias}' in skill '{canon}' matches its own canonical name."
-            assert (
-                alias_norm not in canonical_names
-            ), f"Alias '{alias}' in skill '{canon}' collides with another skill's canonical name."
-            assert (
-                alias_norm not in alias_to_skill
-            ), f"Alias '{alias}' in skill '{canon}' collides with alias in skill '{alias_to_skill[alias_norm]}'."
+            assert alias_norm != canon_norm, (
+                f"Alias '{alias}' in skill '{canon}' matches its own canonical name."
+            )
+            assert alias_norm not in canonical_names, (
+                f"Alias '{alias}' in skill '{canon}' collides with another skill's canonical name."
+            )
+            assert alias_norm not in alias_to_skill, (
+                f"Alias '{alias}' in skill '{canon}' collides with alias in skill '{alias_to_skill[alias_norm]}'."
+            )
             alias_to_skill[alias_norm] = canon
 
 

@@ -12,8 +12,8 @@ from app.models.assessment_definition import (
     AssessmentStatus,
     AssessmentType,
 )
-from app.models.assessment_task import AssessmentTask
-from app.models.evaluation_rubric import EvaluationRubric
+from app.models.assessment_task import AssessmentTask, TaskType
+from app.models.evaluation_rubric import EvaluationMode, EvaluationRubric
 from app.repositories.assessment_definition import AssessmentDefinitionRepository
 from app.repositories.assessment_task import AssessmentTaskRepository
 from app.repositories.competency import CompetencyRepository
@@ -35,6 +35,7 @@ from app.schemas.assessment import (
     build_candidate_metadata,
     build_candidate_payload,
 )
+from app.workers.evaluators.manual import extract_automated_criterion_ids
 
 
 class AssessmentCatalogError(Exception):
@@ -412,6 +413,14 @@ class AssessmentCatalogService:
                     )
             update_dict["order_index"] = update_in.order_index
         if update_in.task_type is not None:
+            if task.rubric is not None:
+                self._validate_task_rubric_compatibility(
+                    task_identifier=task.identifier,
+                    task_type=update_in.task_type,
+                    evaluation_mode=task.rubric.evaluation_mode,
+                    criteria=list(task.rubric.criteria or []),
+                    rubric_metadata=dict(task.rubric.rubric_metadata or {}),
+                )
             update_dict["task_type"] = update_in.task_type
         if update_in.prompt is not None:
             update_dict["prompt"] = update_in.prompt
@@ -523,10 +532,16 @@ class AssessmentCatalogService:
                 "Cannot modify rubric of a published or deprecated assessment version."
             )
 
-        criteria_dicts = [
-            c.model_dump() if hasattr(c, "model_dump") else c
-            for c in rubric_in.criteria
+        criteria_dicts: list[dict[str, Any]] = [
+            c if isinstance(c, dict) else c.model_dump() for c in rubric_in.criteria
         ]
+        self._validate_task_rubric_compatibility(
+            task_identifier=task.identifier,
+            task_type=task.task_type,
+            evaluation_mode=rubric_in.evaluation_mode,
+            criteria=criteria_dicts,
+            rubric_metadata=dict(rubric_in.rubric_metadata or {}),
+        )
 
         existing_rubric = self.rubric_repo.get_by_task_id(task_id)
         if existing_rubric:
@@ -586,6 +601,13 @@ class AssessmentCatalogService:
                 raise AssessmentValidationError(
                     f"Task '{task.identifier}' must have an EvaluationRubric before publication."
                 )
+            self._validate_task_rubric_compatibility(
+                task_identifier=task.identifier,
+                task_type=task.task_type,
+                evaluation_mode=task.rubric.evaluation_mode,
+                criteria=list(task.rubric.criteria or []),
+                rubric_metadata=dict(task.rubric.rubric_metadata or {}),
+            )
             if task.competency_id:
                 comp = self.competency_repo.get_by_id(task.competency_id)
                 if not comp:
@@ -803,10 +825,17 @@ class AssessmentCatalogService:
         self.db.flush()
 
         if task_in.rubric:
-            criteria_dicts = [
-                c.model_dump() if hasattr(c, "model_dump") else c
+            criteria_dicts: list[dict[str, Any]] = [
+                c if isinstance(c, dict) else c.model_dump()
                 for c in task_in.rubric.criteria
             ]
+            self._validate_task_rubric_compatibility(
+                task_identifier=task_in.identifier,
+                task_type=task_in.task_type,
+                evaluation_mode=task_in.rubric.evaluation_mode,
+                criteria=criteria_dicts,
+                rubric_metadata=dict(task_in.rubric.rubric_metadata or {}),
+            )
             rubric = EvaluationRubric(
                 task_id=db_task.id,
                 evaluation_mode=task_in.rubric.evaluation_mode,
@@ -816,6 +845,48 @@ class AssessmentCatalogService:
             self.db.add(rubric)
 
         return db_task
+
+    @staticmethod
+    def _validate_task_rubric_compatibility(
+        *,
+        task_identifier: str,
+        task_type: TaskType,
+        evaluation_mode: EvaluationMode,
+        criteria: list[dict[str, Any]],
+        rubric_metadata: dict[str, Any],
+    ) -> None:
+        """
+        Enforce alignment between authored (TaskType, EvaluationMode, criteria)
+        and StandardAssessmentEvaluator runtime support.
+        """
+        if evaluation_mode == EvaluationMode.AUTOMATED:
+            if task_type != TaskType.MULTIPLE_CHOICE:
+                raise AssessmentValidationError(
+                    f"Task '{task_identifier}' has task type '{task_type.value}' which is not "
+                    f"supported for '{EvaluationMode.AUTOMATED.value}' evaluation."
+                )
+        elif evaluation_mode == EvaluationMode.RUBRIC_SEMI_AUTOMATED:
+            automated_ids = extract_automated_criterion_ids(criteria, rubric_metadata)
+            if task_type != TaskType.MULTIPLE_CHOICE and automated_ids:
+                raise AssessmentValidationError(
+                    f"Task '{task_identifier}' has task type '{task_type.value}' with "
+                    f"'{EvaluationMode.RUBRIC_SEMI_AUTOMATED.value}' mode and automated criteria "
+                    f"{sorted(automated_ids)}, which is not supported for automated evaluation."
+                )
+            if task_type == TaskType.MULTIPLE_CHOICE and automated_ids:
+                defined_ids = {
+                    cid.strip()
+                    for item in criteria
+                    if isinstance(item, dict)
+                    for cid in [item.get("criterion_id") or item.get("id")]
+                    if isinstance(cid, str) and cid.strip()
+                }
+                unknown_ids = sorted(automated_ids - defined_ids)
+                if unknown_ids:
+                    raise AssessmentValidationError(
+                        f"MCQ task '{task_identifier}' declares automated criterion IDs "
+                        f"{unknown_ids} that do not match any criterion in rubric criteria."
+                    )
 
     def to_author_task_response(
         self, task: AssessmentTask

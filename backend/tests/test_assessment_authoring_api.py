@@ -70,7 +70,7 @@ def _seed_skill_and_competency(
     return skill, comp
 
 
-def _sample_rubric_payload(mode: str = "AUTOMATED") -> dict[str, object]:
+def _sample_rubric_payload(mode: str = "RUBRIC_MANUAL") -> dict[str, object]:
     return {
         "evaluation_mode": mode,
         "criteria": [
@@ -498,10 +498,10 @@ def test_task_crud_reorder_conflicts_and_rubric_authoring(
     put_rubric = client.put(
         f"/api/v1/assessments/authoring/tasks/{t1['id']}/rubric",
         headers=admin_headers,
-        json=_sample_rubric_payload("RUBRIC_MANUAL"),
+        json=_sample_rubric_payload("RUBRIC_SEMI_AUTOMATED"),
     )
     assert put_rubric.status_code == status.HTTP_200_OK
-    assert put_rubric.json()["evaluation_mode"] == "RUBRIC_MANUAL"
+    assert put_rubric.json()["evaluation_mode"] == "RUBRIC_SEMI_AUTOMATED"
 
     # Delete draft task -> 204, then 404 on second delete
     del_resp = client.delete(
@@ -663,7 +663,7 @@ def test_lifecycle_immutability_candidate_isolation_and_attempt_preservation(
         attempt_id=attempt.id,
         task_id=uuid.UUID(v1_task_id),
         assessment_definition_id=uuid.UUID(v1_id),
-        evaluation_mode=EvaluationMode.AUTOMATED,
+        evaluation_mode=EvaluationMode.RUBRIC_MANUAL,
         task_payload_snapshot={"language": "python"},
         rubric_criteria_snapshot=[{"criterion_id": "correctness"}],
         rubric_metadata_snapshot={"hidden_tests": ["assert solve([]) == 0"]},
@@ -714,3 +714,35 @@ def test_lifecycle_immutability_candidate_isolation_and_attempt_preservation(
     assert persisted_eval.rubric_metadata_snapshot == {
         "hidden_tests": ["assert solve([]) == 0"]
     }
+
+
+def test_api_rejects_incompatible_task_rubric_with_422(
+    client: TestClient, db: Session
+) -> None:
+    _, admin_headers = _create_user_with_headers(
+        client, db, role="admin", prefix="admin"
+    )
+    resp = client.post(
+        "/api/v1/assessments/authoring",
+        headers=admin_headers,
+        json={
+            "identifier": f"compat-api-{uuid.uuid4().hex[:8]}",
+            "title": "Incompatible Task Rubric",
+            "description": "Should return 422.",
+            "assessment_type": "PRACTICAL_CODING",
+            "difficulty": "BEGINNER",
+            "tasks": [
+                {
+                    "identifier": "coding-auto",
+                    "order_index": 0,
+                    "title": "Coding Auto",
+                    "task_type": "CODING",
+                    "prompt": "Solve",
+                    "payload": {},
+                    "task_metadata": {},
+                    "rubric": _sample_rubric_payload("AUTOMATED"),
+                }
+            ],
+        },
+    )
+    assert resp.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT

@@ -172,9 +172,9 @@ def test_practice_models_isolated_from_targets_assessments_and_evidence() -> Non
         referenced_tables = {
             fk.column.table.name for fk in model.__table__.foreign_keys
         }
-        assert referenced_tables.isdisjoint(
-            forbidden_targets
-        ), f"{model.__name__} unexpectedly references {referenced_tables & forbidden_targets}"
+        assert referenced_tables.isdisjoint(forbidden_targets), (
+            f"{model.__name__} unexpectedly references {referenced_tables & forbidden_targets}"
+        )
 
     session_cols = {col.name for col in PracticeSession.__table__.columns}
     assert "candidate_target_id" not in session_cols
@@ -664,7 +664,8 @@ def test_migration_018_sqlite_upgrade_downgrade_reupgrade(tmp_path: Path) -> Non
 
     engine = create_engine(sqlite_url)
     with engine.connect() as conn:
-        conn.execute(text("""
+        conn.execute(
+            text("""
                 CREATE TABLE users (
                     id CHAR(32) PRIMARY KEY,
                     email VARCHAR(255) UNIQUE NOT NULL,
@@ -672,7 +673,8 @@ def test_migration_018_sqlite_upgrade_downgrade_reupgrade(tmp_path: Path) -> Non
                     name VARCHAR(255) NOT NULL,
                     created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL
                 );
-            """))
+            """)
+        )
         conn.commit()
 
     expected_tables = {

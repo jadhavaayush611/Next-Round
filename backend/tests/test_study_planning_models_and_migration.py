@@ -368,7 +368,8 @@ def test_migration_019_sqlite_upgrade_downgrade_reupgrade(tmp_path: Path) -> Non
     engine = create_engine(db_url)
     try:
         with engine.connect() as conn:
-            conn.execute(text("""
+            conn.execute(
+                text("""
                     CREATE TABLE users (
                         id CHAR(32) PRIMARY KEY,
                         email VARCHAR(255) UNIQUE NOT NULL,
@@ -376,7 +377,8 @@ def test_migration_019_sqlite_upgrade_downgrade_reupgrade(tmp_path: Path) -> Non
                         name VARCHAR(255) NOT NULL,
                         created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL
                     );
-                    """))
+                    """)
+            )
             conn.commit()
             alembic_cfg.attributes["connection"] = conn
             command.upgrade(alembic_cfg, "019_create_study_planning_tables")

@@ -57,7 +57,7 @@ def _seed_skill_and_competency(
 
 
 def _sample_rubric(
-    mode: EvaluationMode = EvaluationMode.AUTOMATED,
+    mode: EvaluationMode = EvaluationMode.RUBRIC_MANUAL,
 ) -> EvaluationRubricCreate:
     return EvaluationRubricCreate(
         evaluation_mode=mode,
@@ -356,14 +356,16 @@ def test_revision_cloning_and_source_isolation(db: Session) -> None:
     service.update_draft_task(
         v2_task.id, AssessmentTaskUpdate(prompt="Updated v2 prompt")
     )
-    service.set_task_rubric(v2_task.id, _sample_rubric(EvaluationMode.RUBRIC_MANUAL))
+    service.set_task_rubric(
+        v2_task.id, _sample_rubric(EvaluationMode.RUBRIC_SEMI_AUTOMATED)
+    )
 
     # Verify v1 remains completely unchanged
     v1_detail = service.get_definition_for_authoring(v1.id)
     assert v1_detail.title == "Java v1"
     assert v1_detail.tasks[0].prompt == "Prompt for j1"
     assert v1_detail.tasks[0].rubric is not None
-    assert v1_detail.tasks[0].rubric.evaluation_mode == EvaluationMode.AUTOMATED
+    assert v1_detail.tasks[0].rubric.evaluation_mode == EvaluationMode.RUBRIC_MANUAL
 
 
 def test_version_lock_key_normalization_and_acquisition_order(
@@ -489,3 +491,265 @@ def test_version_uniqueness_conflict_vs_unrelated_integrity_error(
                 difficulty=AssessmentDifficulty.BEGINNER,
             )
         )
+
+
+def test_evaluator_compatibility_enforced_across_authoring_and_publish(
+    db: Session,
+) -> None:
+    from app.models.evaluation_rubric import EvaluationRubric
+
+    service = AssessmentCatalogService(db)
+
+    # 1. Valid: MULTIPLE_CHOICE with AUTOMATED, RUBRIC_MANUAL, and RUBRIC_SEMI_AUTOMATED (matching ID)
+    valid_mcq_def = service.create_definition(
+        AssessmentDefinitionCreate(
+            identifier=f"compat-mcq-{uuid.uuid4().hex[:8]}",
+            title="Compat MCQ",
+            description="Valid MCQ compatibility.",
+            assessment_type=AssessmentType.CONCEPTUAL_KNOWLEDGE,
+            difficulty=AssessmentDifficulty.BEGINNER,
+            tasks=[
+                AssessmentTaskCreate(
+                    identifier="mcq-auto",
+                    order_index=0,
+                    title="MCQ Auto",
+                    task_type=TaskType.MULTIPLE_CHOICE,
+                    prompt="Pick one",
+                    rubric=_sample_rubric(EvaluationMode.AUTOMATED),
+                ),
+                AssessmentTaskCreate(
+                    identifier="mcq-semi",
+                    order_index=1,
+                    title="MCQ Semi",
+                    task_type=TaskType.MULTIPLE_CHOICE,
+                    prompt="Pick and explain",
+                    rubric=EvaluationRubricCreate(
+                        evaluation_mode=EvaluationMode.RUBRIC_SEMI_AUTOMATED,
+                        criteria=[
+                            RubricCriterionSchema(
+                                criterion_id="correctness",
+                                name="Correctness",
+                                description="Auto-graded MCQ criterion.",
+                            )
+                        ],
+                        rubric_metadata={"automated_criterion_ids": ["correctness"]},
+                    ),
+                ),
+            ],
+        )
+    )
+    published = service.publish_assessment(valid_mcq_def.id)
+    assert published.status == AssessmentStatus.PUBLISHED
+
+    # 2. _add_task_internal via create_definition / add_task_to_draft rejects non-MCQ + AUTOMATED
+    for bad_type in (TaskType.CODING, TaskType.CODE_ANALYSIS, TaskType.FREE_RESPONSE):
+        with pytest.raises(AssessmentValidationError, match="not supported"):
+            service.create_definition(
+                AssessmentDefinitionCreate(
+                    identifier=f"compat-bad-{uuid.uuid4().hex[:8]}",
+                    title="Bad Inline",
+                    description="Invalid mode.",
+                    assessment_type=AssessmentType.PRACTICAL_CODING,
+                    difficulty=AssessmentDifficulty.BEGINNER,
+                    tasks=[
+                        AssessmentTaskCreate(
+                            identifier="bad-inline",
+                            order_index=0,
+                            title="Bad Inline",
+                            task_type=bad_type,
+                            prompt="Solve",
+                            rubric=_sample_rubric(EvaluationMode.AUTOMATED),
+                        )
+                    ],
+                )
+            )
+
+    draft = service.create_definition(
+        AssessmentDefinitionCreate(
+            identifier=f"compat-draft-{uuid.uuid4().hex[:8]}",
+            title="Compat Draft",
+            description="Testing draft paths.",
+            assessment_type=AssessmentType.PRACTICAL_CODING,
+            difficulty=AssessmentDifficulty.INTERMEDIATE,
+        )
+    )
+    coding_task = service.add_task_to_draft(
+        draft.id,
+        _sample_task(identifier="coding-1", order_index=0, with_rubric=False),
+    )
+
+    # 3. set_task_rubric rejects CODING + AUTOMATED and CODING + RUBRIC_SEMI_AUTOMATED with automated criteria
+    with pytest.raises(AssessmentValidationError, match="AUTOMATED"):
+        service.set_task_rubric(
+            coding_task.id, _sample_rubric(EvaluationMode.AUTOMATED)
+        )
+
+    with pytest.raises(AssessmentValidationError, match="automated criteria"):
+        service.set_task_rubric(
+            coding_task.id,
+            EvaluationRubricCreate(
+                evaluation_mode=EvaluationMode.RUBRIC_SEMI_AUTOMATED,
+                criteria=[
+                    RubricCriterionSchema(
+                        criterion_id="auto_c1",
+                        name="Auto",
+                        description="Not supported for CODING.",
+                    )
+                ],
+                rubric_metadata={"automated_criterion_ids": ["auto_c1"]},
+            ),
+        )
+
+    # CODING + RUBRIC_SEMI_AUTOMATED with 0 automated criteria is allowed
+    service.set_task_rubric(
+        coding_task.id, _sample_rubric(EvaluationMode.RUBRIC_SEMI_AUTOMATED)
+    )
+
+    # 4. update_draft_task rejects changing MULTIPLE_CHOICE + AUTOMATED task to CODING
+    mcq_task = service.add_task_to_draft(
+        draft.id,
+        AssessmentTaskCreate(
+            identifier="mcq-switch",
+            order_index=1,
+            title="MCQ Switch",
+            task_type=TaskType.MULTIPLE_CHOICE,
+            prompt="Choose",
+            rubric=_sample_rubric(EvaluationMode.AUTOMATED),
+        ),
+    )
+    with pytest.raises(AssessmentValidationError, match="not supported"):
+        service.update_draft_task(
+            mcq_task.id, AssessmentTaskUpdate(task_type=TaskType.CODING)
+        )
+
+    # 5. publish_assessment rejects a persisted inconsistent (CODING + AUTOMATED) definition
+    inconsistent_def = service.create_definition(
+        AssessmentDefinitionCreate(
+            identifier=f"compat-persisted-{uuid.uuid4().hex[:8]}",
+            title="Persisted Inconsistent",
+            description="Bypassed authoring via direct ORM insert.",
+            assessment_type=AssessmentType.PRACTICAL_CODING,
+            difficulty=AssessmentDifficulty.BEGINNER,
+        )
+    )
+    persisted_task = service.add_task_to_draft(
+        inconsistent_def.id,
+        _sample_task(identifier="persisted-coding", order_index=0, with_rubric=False),
+    )
+    db.add(
+        EvaluationRubric(
+            task_id=persisted_task.id,
+            evaluation_mode=EvaluationMode.AUTOMATED,
+            criteria=[],
+            rubric_metadata={},
+        )
+    )
+    db.commit()
+
+    with pytest.raises(AssessmentValidationError, match="not supported"):
+        service.publish_assessment(inconsistent_def.id)
+
+
+def test_invalid_rubric_compatibility_leaves_no_committed_partial_records_on_rollback(
+    db: Session,
+) -> None:
+    from sqlalchemy import select
+
+    from app.models.assessment_definition import AssessmentDefinition
+    from app.models.assessment_task import AssessmentTask
+    from app.models.evaluation_rubric import EvaluationRubric
+
+    service = AssessmentCatalogService(db)
+    def_ident = f"tx-safety-def-{uuid.uuid4().hex[:8]}"
+
+    # 1. create_definition with valid task 1 + incompatible task 2 -> AssessmentValidationError
+    with pytest.raises(AssessmentValidationError, match="not supported"):
+        service.create_definition(
+            AssessmentDefinitionCreate(
+                identifier=def_ident,
+                title="Tx Safety Def",
+                description="Must not partially persist on rollback.",
+                assessment_type=AssessmentType.PRACTICAL_CODING,
+                difficulty=AssessmentDifficulty.BEGINNER,
+                tasks=[
+                    _sample_task(identifier="valid-t1", order_index=0),
+                    AssessmentTaskCreate(
+                        identifier="invalid-t2",
+                        order_index=1,
+                        title="Invalid Coding Auto",
+                        task_type=TaskType.CODING,
+                        prompt="Solve",
+                        rubric=_sample_rubric(EvaluationMode.AUTOMATED),
+                    ),
+                ],
+            )
+        )
+    db.rollback()
+
+    with Session(bind=db.get_bind()) as check_db:
+        assert (
+            check_db.execute(
+                select(AssessmentDefinition).where(
+                    AssessmentDefinition.identifier == def_ident
+                )
+            ).scalar_one_or_none()
+            is None
+        )
+        assert (
+            check_db.execute(
+                select(AssessmentTask).where(
+                    AssessmentTask.identifier.in_(["valid-t1", "invalid-t2"])
+                )
+            )
+            .scalars()
+            .all()
+            == []
+        )
+
+    # 2. add_task_to_draft with incompatible rubric -> AssessmentValidationError, 0 tasks persisted
+    draft_ident = f"tx-safety-draft-{uuid.uuid4().hex[:8]}"
+    draft = service.create_definition(
+        AssessmentDefinitionCreate(
+            identifier=draft_ident,
+            title="Tx Safety Draft",
+            description="Draft before invalid add_task_to_draft.",
+            assessment_type=AssessmentType.PRACTICAL_CODING,
+            difficulty=AssessmentDifficulty.BEGINNER,
+        )
+    )
+    draft_id = draft.id
+
+    with pytest.raises(AssessmentValidationError, match="not supported"):
+        service.add_task_to_draft(
+            draft_id,
+            AssessmentTaskCreate(
+                identifier="bad-added-task",
+                order_index=0,
+                title="Bad Added Task",
+                task_type=TaskType.CODING,
+                prompt="Solve",
+                rubric=_sample_rubric(EvaluationMode.AUTOMATED),
+            ),
+        )
+    db.rollback()
+
+    persisted_tasks = (
+        db.execute(
+            select(AssessmentTask).where(
+                AssessmentTask.assessment_definition_id == draft_id
+            )
+        )
+        .scalars()
+        .all()
+    )
+    persisted_rubrics = (
+        db.execute(
+            select(EvaluationRubric)
+            .join(AssessmentTask, AssessmentTask.id == EvaluationRubric.task_id)
+            .where(AssessmentTask.assessment_definition_id == draft_id)
+        )
+        .scalars()
+        .all()
+    )
+    assert persisted_tasks == []
+    assert persisted_rubrics == []

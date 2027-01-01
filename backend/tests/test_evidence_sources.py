@@ -245,9 +245,9 @@ def test_reject_invalid_and_unsafe_urls(client: TestClient, db: Session) -> None
 
     for payload in bad_payloads:
         res = client.post("/api/v1/evidence-sources", headers=headers, json=payload)
-        assert (
-            res.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
-        ), f"Expected 422 for payload {payload}, got {res.status_code}: {res.text}"
+        assert res.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY, (
+            f"Expected 422 for payload {payload}, got {res.status_code}: {res.text}"
+        )
 
 
 def test_cannot_forge_verification_status_on_creation(

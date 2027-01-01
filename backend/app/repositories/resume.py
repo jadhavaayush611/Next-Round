@@ -1,4 +1,4 @@
-﻿import uuid
+import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
