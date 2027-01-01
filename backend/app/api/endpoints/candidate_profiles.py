@@ -8,12 +8,16 @@ from app.schemas.candidate_intelligence import (
     CandidateIntelligenceOverviewResponse,
 )
 from app.schemas.candidate_profile import (
+    CandidateOnboardingStatusResponse,
     CandidateProfileCreate,
     CandidateProfileResponse,
     CandidateProfileUpdate,
 )
 from app.services.candidate_intelligence_service import (
     CandidateIntelligenceService,
+)
+from app.services.candidate_onboarding_status_service import (
+    CandidateOnboardingStatusService,
 )
 from app.services.candidate_service import CandidateService
 
@@ -62,6 +66,22 @@ def get_candidate_intelligence_overview(
         skills_preview_offset=skills_preview_offset,
         recommendations_preview_limit=recommendations_preview_limit,
     )
+
+
+@router.get(
+    "/onboarding-status",
+    response_model=CandidateOnboardingStatusResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Get unified candidate onboarding status",
+    description="Returns read-only required onboarding milestones, optional setup diagnostics, and ongoing preparation flags for the authenticated candidate.",
+)
+def get_candidate_onboarding_status(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> CandidateOnboardingStatusResponse:
+    """Fetch unified, read-only onboarding status for the authenticated user."""
+    service = CandidateOnboardingStatusService(db)
+    return service.get_onboarding_status(current_user)
 
 
 @router.get(

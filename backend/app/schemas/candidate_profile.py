@@ -1,9 +1,11 @@
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
+from app.models.resume import ResumeStatus
+from app.models.resume_parse import ParseStatus
 from app.schemas.candidate_target import CandidateTargetResponse
 
 PROFILE_IMMUTABLE_FIELDS = {
@@ -104,3 +106,71 @@ class CandidateProfileResponse(CandidateProfileBase):
     created_at: datetime
     updated_at: datetime
     active_target: CandidateTargetResponse | None = None
+
+
+OnboardingStepId = Literal[
+    "CREATE_PROFILE",
+    "SELECT_DISCIPLINE",
+    "SELECT_TARGET",
+    "ADD_SKILLS_OR_RESUME",
+]
+NextOnboardingStep = Literal[
+    "CREATE_PROFILE",
+    "SELECT_DISCIPLINE",
+    "SELECT_TARGET",
+    "ADD_SKILLS_OR_RESUME",
+    "COMPLETE",
+]
+
+
+class OnboardingStepStatus(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    step_id: OnboardingStepId
+    label: str
+    description: str
+    completed: bool
+
+
+class RequiredOnboardingStatus(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    has_profile: bool
+    has_discipline: bool
+    has_active_target: bool
+    has_skills_claims_or_ready_resume: bool
+    is_onboarding_complete: bool
+    next_required_step: NextOnboardingStep
+    steps: list[OnboardingStepStatus]
+
+
+class OptionalSetupStatus(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    has_preferred_locations: bool
+    has_graduation_year: bool
+    has_resume: bool
+    has_archived_resumes_only: bool
+    latest_resume_status: ResumeStatus | None = None
+    latest_parse_status: ParseStatus | None = None
+    has_ready_resume_parse: bool
+    parse_failure_message: str | None = None
+    has_evidence_source: bool
+    has_available_evidence_source: bool
+
+
+class OngoingPreparationStatus(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    has_study_plan: bool
+    has_active_study_plan: bool
+    has_practice_activity: bool
+    has_assessment_activity: bool
+
+
+class CandidateOnboardingStatusResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    required_onboarding: RequiredOnboardingStatus
+    optional_setup: OptionalSetupStatus
+    ongoing_preparation: OngoingPreparationStatus
